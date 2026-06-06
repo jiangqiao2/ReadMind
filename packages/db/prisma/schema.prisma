@@ -1,0 +1,252 @@
+generator client {
+  provider        = "prisma-client-js"
+  previewFeatures = ["postgresqlExtensions"]
+}
+
+datasource db {
+  provider   = "postgresql"
+  url        = env("DATABASE_URL")
+  extensions = [pgvector(map: "vector")]
+}
+
+/// 文档索引生命周期状态，驱动前端展示和后端是否允许问答。
+enum DocumentStatus {
+  /// 文件记录已创建，但尚未开始解析或索引。
+  uploaded
+  /// 后端 worker 正在抽取文本、切块和生成向量。
+  indexing
+  /// 文档索引完成，可以进入 RAG/Agent 问答流程。
+  ready
+  /// 文档解析或索引失败，需要用户重试或查看错误。
+  failed
+}
+
+/// 聊天消息角色，和 LLM 对话协议保持一致。
+enum ChatMessageRole {
+  /// 用户输入的问题或指令。
+  user
+  /// AI 助手生成的回答。
+  assistant
+  /// 系统提示或后台注入的控制消息。
+  system
+}
+
+/// Agent 运行状态，用于追踪长任务、失败重试和 trace 记录。
+enum AgentRunStatus {
+  /// 任务已进入队列，尚未开始执行。
+  queued
+  /// Agent 正在调用工具或生成回答。
+  running
+  /// Agent 已成功完成并写入输出。
+  completed
+  /// Agent 执行失败，error 字段记录失败原因。
+  failed
+}
+
+/// 用户实体。MVP 可为空用户运行，后续接入账号、订阅和云端同步时使用。
+model User {
+  /// 用户唯一标识。
+  id        String     @id @default(cuid())
+  /// 登录邮箱，接入认证后作为唯一账号凭据。
+  email     String?    @unique
+  /// 用户展示名。
+  name      String?
+  /// 用户拥有的云端托管文档。
+  documents Document[]
+  /// 用户记录创建时间。
+  createdAt DateTime   @default(now())
+  /// 用户记录最后更新时间。
+  updatedAt DateTime   @updatedAt
+}
+
+/// 云端托管的 PDF 文档。它是页面、chunk、批注和聊天会话的聚合根。
+model Document {
+  /// 文档唯一标识，前端路由、聊天和引用都依赖它。
+  id          String            @id @default(cuid())
+  /// 文档所有者；MVP mock 阶段可为空。
+  ownerId     String?
+  owner       User?             @relation(fields: [ownerId], references: [id])
+  /// 文档标题，默认可来自文件名，后续可由用户修改。
+  title       String
+  /// 用户上传时的原始文件名。
+  fileName    String
+  /// 对象存储中的唯一 key，用于重新下载或后台索引 PDF。
+  storageKey  String            @unique
+  /// 文档索引状态，控制前端是否展示可问答能力。
+  status      DocumentStatus    @default(uploaded)
+  /// PDF 总页数，索引完成后写入。
+  pageCount   Int?
+  /// 文档按页抽取出的文本。
+  pages       DocumentPage[]
+  /// 文档切分出的 RAG 检索块。
+  chunks      DocumentChunk[]
+  /// 用户围绕该文档创建的阅读对话。
+  sessions    ChatSession[]
+  /// 用户在该文档上的批注和笔记。
+  annotations Annotation[]
+  /// 与该文档相关的 Agent 执行记录。
+  agentRuns   AgentRun[]
+  /// 文档记录创建时间。
+  createdAt   DateTime          @default(now())
+  /// 文档记录最后更新时间。
+  updatedAt   DateTime          @updatedAt
+
+  @@index([ownerId])
+  @@index([status])
+}
+
+/// PDF 单页文本。用于页内搜索、引用回跳和局部上下文构造。
+model DocumentPage {
+  /// 页面记录唯一标识。
+  id         String   @id @default(cuid())
+  /// 所属文档标识。
+  documentId String
+  document   Document @relation(fields: [documentId], references: [id], onDelete: Cascade)
+  /// 从 1 开始的 PDF 页码。
+  pageNumber Int
+  /// 该页抽取出的纯文本。
+  text       String
+  /// 页面宽度，后续用于 bbox 与 PDF 视图坐标转换。
+  width      Float?
+  /// 页面高度，后续用于 bbox 与 PDF 视图坐标转换。
+  height     Float?
+  /// 页面文本写入时间。
+  createdAt  DateTime @default(now())
+
+  @@unique([documentId, pageNumber])
+}
+
+/// RAG 检索块。每个 chunk 保留页码、章节和向量，供 Agent 工具检索。
+model DocumentChunk {
+  /// chunk 唯一标识，AI citation 会引用它。
+  id           String   @id @default(cuid())
+  /// 所属文档标识。
+  documentId   String
+  document     Document @relation(fields: [documentId], references: [id], onDelete: Cascade)
+  /// chunk 起始页码。
+  pageStart    Int
+  /// chunk 结束页码，跨页 chunk 时不同于 pageStart。
+  pageEnd      Int
+  /// chunk 所属章节标题，用于回答引用和检索过滤。
+  sectionTitle String?
+  /// chunk 原文内容。
+  text         String
+  /// 估算 token 数，后续用于上下文预算控制。
+  tokenCount   Int?
+  /// pgvector 向量字段，维度按当前 embedding 模型预留。
+  embedding    Unsupported("vector(1536)")?
+  /// chunk 创建时间。
+  createdAt    DateTime @default(now())
+
+  @@index([documentId])
+}
+
+/// 阅读对话会话。一个会话绑定一篇论文，承载连续问答上下文。
+model ChatSession {
+  /// 会话唯一标识。
+  id         String        @id @default(cuid())
+  /// 会话所属文档标识。
+  documentId String
+  document   Document      @relation(fields: [documentId], references: [id], onDelete: Cascade)
+  /// 会话标题，可由用户设置或后续由 Agent 自动生成。
+  title      String
+  /// 会话中的消息列表。
+  messages   ChatMessage[]
+  /// 会话创建时间。
+  createdAt  DateTime      @default(now())
+  /// 会话最后更新时间。
+  updatedAt  DateTime      @updatedAt
+
+  @@index([documentId])
+}
+
+/// 聊天消息。assistant 消息可带 citation，用户消息通常不带引用。
+model ChatMessage {
+  /// 消息唯一标识。
+  id        String          @id @default(cuid())
+  /// 所属会话标识。
+  sessionId String
+  session   ChatSession     @relation(fields: [sessionId], references: [id], onDelete: Cascade)
+  /// 消息角色。
+  role      ChatMessageRole
+  /// 消息正文。
+  content   String
+  /// AI 回答引用列表。
+  citations Citation[]
+  /// 消息创建时间。
+  createdAt DateTime        @default(now())
+
+  @@index([sessionId])
+}
+
+/// AI 回答引用。用于把回答中的结论回跳到 PDF 页码和 chunk。
+model Citation {
+  /// 引用唯一标识。
+  id          String       @id @default(cuid())
+  /// 引用所属的 assistant 消息。
+  messageId   String
+  message     ChatMessage  @relation(fields: [messageId], references: [id], onDelete: Cascade)
+  /// 引用所属文档标识。
+  documentId  String
+  /// 引用所在页码。
+  page        Int
+  /// 引用命中的 chunk 标识，后续用于精确高亮。
+  chunkId     String?
+  /// 引用所属章节标题。
+  sectionTitle String?
+  /// 展示给用户的短原文片段。
+  quote       String?
+  /// 引用创建时间。
+  createdAt   DateTime     @default(now())
+}
+
+/// 用户批注。当前以页码和文本为主，后续可扩展 PDF 坐标范围。
+model Annotation {
+  /// 批注唯一标识。
+  id         String   @id @default(cuid())
+  /// 批注所属文档标识。
+  documentId String
+  document   Document @relation(fields: [documentId], references: [id], onDelete: Cascade)
+  /// 批注所在页码。
+  page       Int
+  /// 被批注的原文文本。
+  text       String
+  /// 用户输入的笔记内容。
+  note       String?
+  /// 高亮颜色，前端用于渲染批注层。
+  color      String
+  /// 批注创建时间。
+  createdAt  DateTime @default(now())
+  /// 批注最后更新时间。
+  updatedAt  DateTime @updatedAt
+
+  @@index([documentId, page])
+}
+
+/// Agent 执行记录。用于追踪工具调用、长任务状态、错误和后续调试 trace。
+model AgentRun {
+  /// Agent run 唯一标识。
+  id         String         @id @default(cuid())
+  /// Agent run 关联的文档。
+  documentId String
+  document   Document       @relation(fields: [documentId], references: [id], onDelete: Cascade)
+  /// 可选会话标识，文档级摘要等任务可以没有 session。
+  sessionId  String?
+  /// 当前执行状态。
+  status     AgentRunStatus @default(queued)
+  /// Agent 输入快照，便于复盘问题和重放。
+  input      Json
+  /// Agent 输出快照，成功后写入。
+  output     Json?
+  /// 外部 tracing 系统的 trace 标识。
+  traceId    String?
+  /// 失败原因，只有 failed 状态下有意义。
+  error      String?
+  /// Agent run 创建时间。
+  createdAt  DateTime       @default(now())
+  /// Agent run 最后更新时间。
+  updatedAt  DateTime       @updatedAt
+
+  @@index([documentId])
+  @@index([sessionId])
+}

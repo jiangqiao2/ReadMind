@@ -1,0 +1,1001 @@
+import {
+  Bot,
+  Clock3,
+  FilePlus2,
+  Highlighter,
+  MessageSquare,
+  Minus,
+  Plus,
+  Search,
+  Send,
+  Settings,
+  Star,
+  StickyNote
+} from "lucide-react";
+import { useCallback, useEffect, useMemo, useState } from "react";
+import type {
+  ChatMessage,
+  ChatSession,
+  Document,
+  PaperCard,
+  HealthResponse,
+  LlmProviderId,
+  LlmProviderPreset,
+  LlmSettings,
+  SelectionAction,
+  SelectionContext
+} from "@readmind/shared";
+import { apiClient } from "../api/client";
+import { PDFViewer, type PDFSelectionAction } from "./PDFViewer";
+
+/**
+ * 静态文档大纲示例。
+ * PDF outline 识别还未接入时，先保留大纲区域的阅读器形态。
+ */
+const sampleOutline = [
+  { level: 1, label: "1 Introduction" },
+  { level: 1, label: "2 Related Work" },
+  { level: 1, label: "3 Methodology", active: true },
+  { level: 2, label: "3.1 Overview", active: true },
+  { level: 2, label: "3.2 Model Architecture" },
+  { level: 2, label: "3.3 Training Objective" },
+  { level: 1, label: "4 Experiments" },
+  { level: 1, label: "5 Conclusion" }
+];
+
+/**
+ * 桌面端主界面。
+ * 负责组织 PDF 文件打开、上传索引、选区 AI 动作和右侧聊天面板状态。
+ */
+export function App() {
+  const [health, setHealth] = useState<HealthResponse | null>(null);
+  const [healthError, setHealthError] = useState<string | null>(null);
+  const [document, setDocument] = useState<Document | null>(null);
+  const [session, setSession] = useState<ChatSession | null>(null);
+  const [messages, setMessages] = useState<ChatMessage[]>([]);
+  const [paperCard, setPaperCard] = useState<PaperCard | null>(null);
+  const [draft, setDraft] = useState("这篇论文的核心贡献是什么？");
+  const [isSending, setIsSending] = useState(false);
+  const [isUploading, setIsUploading] = useState(false);
+  const [pdfFile, setPdfFile] = useState<File | null>(null);
+  const [scale, setScale] = useState(1.15);
+  const [pageState, setPageState] = useState({ page: 0, pageCount: 0 });
+  const [targetPage, setTargetPage] = useState<number | null>(null);
+  const [isSettingsOpen, setIsSettingsOpen] = useState(false);
+  const [providerPresets, setProviderPresets] = useState<LlmProviderPreset[]>([]);
+  const [llmSettings, setLlmSettings] = useState<LlmSettings | null>(null);
+  const [llmForm, setLlmForm] = useState<LlmSettingsForm>(createEmptyLlmForm());
+  const [settingsStatus, setSettingsStatus] = useState<string | null>(null);
+  const [isSavingSettings, setIsSavingSettings] = useState(false);
+  const [isTestingSettings, setIsTestingSettings] = useState(false);
+
+  /** 启动后探测 API 健康状态，让用户知道桌面端是否连上后端。 */
+  useEffect(() => {
+    void apiClient
+      .health()
+      .then((response) => {
+        setHealth(response);
+        setHealthError(null);
+      })
+      .catch((error: unknown) => {
+        setHealth(null);
+        setHealthError(error instanceof Error ? error.message : "API unavailable");
+      });
+  }, []);
+
+  /** 启动后加载模型供应商预设和当前配置，用于设置页初始化。 */
+  useEffect(() => {
+    void Promise.all([
+      apiClient.getLlmProviderPresets(),
+      apiClient.getLlmSettings()
+    ])
+      .then(([presets, settings]) => {
+        setProviderPresets(presets);
+        setLlmSettings(settings);
+        setLlmForm(toLlmSettingsForm(settings));
+      })
+      .catch((error: unknown) => {
+        setSettingsStatus(
+          error instanceof Error ? error.message : "模型配置加载失败"
+        );
+      });
+  }, []);
+
+  /**
+   * 计算左侧栏连接状态文案。
+   * 这里把 health/healthError 压缩成 UI 字符串，避免子组件理解 API 细节。
+   */
+  const connectionLabel = useMemo(() => {
+    if (health) return `API connected · ${health.service}`;
+    if (healthError) return "API offline";
+    return "Checking API";
+  }, [health, healthError]);
+
+  /**
+   * 接收 PDFViewer 识别到的当前页。
+   * 使用稳定回调，避免传入 PDFViewer 后触发文档加载 effect 反复执行。
+   */
+  const handlePdfPageChange = useCallback((page: number, pageCount: number) => {
+    setPageState({ page, pageCount });
+  }, []);
+
+  /**
+   * 打开 AI 模型设置面板。
+   * 设置页优先展示当前后端配置，便于用户切换 DeepSeek、豆包、通义、Kimi 等 provider。
+   */
+  function openSettingsPanel() {
+    if (llmSettings) {
+      setLlmForm(toLlmSettingsForm(llmSettings));
+    }
+    setSettingsStatus(null);
+    setIsSettingsOpen(true);
+  }
+
+  /**
+   * 根据 provider 预设更新表单默认值。
+   * 用户切换供应商时自动填充 Base URL 和推荐模型，减少手动查文档成本。
+   */
+  function handleProviderChange(providerId: LlmProviderId) {
+    const preset = providerPresets.find((item) => item.id === providerId);
+    if (!preset) return;
+
+    setLlmForm((current) => ({
+      ...current,
+      providerId: preset.id,
+      protocol: preset.protocol,
+      apiStyle: preset.apiStyle,
+      baseUrl: preset.baseUrl,
+      chatModel: preset.defaultChatModel,
+      reasoningModel: preset.defaultReasoningModel,
+      longContextModel: preset.defaultLongContextModel
+    }));
+  }
+
+  /**
+   * 保存 AI 模型配置。
+   * API Key 只提交给后端保存；读取配置时后端只返回 hasApiKey，避免 UI 长期持有密钥明文。
+   */
+  async function handleSaveSettings() {
+    setIsSavingSettings(true);
+    setSettingsStatus(null);
+    try {
+      const response = await apiClient.saveLlmSettings(toSaveLlmSettingsRequest(llmForm));
+      setLlmSettings(response.settings);
+      setLlmForm(toLlmSettingsForm(response.settings));
+      setSettingsStatus("模型配置已保存，后续 AI 问答会使用新配置。");
+    } catch (error: unknown) {
+      setSettingsStatus(error instanceof Error ? error.message : "保存模型配置失败");
+    } finally {
+      setIsSavingSettings(false);
+    }
+  }
+
+  /**
+   * 测试 AI 模型连接。
+   * 该动作允许用户在保存前验证 Base URL、模型名和 API Key 是否可用。
+   */
+  async function handleTestSettings() {
+    setIsTestingSettings(true);
+    setSettingsStatus(null);
+    try {
+      const response = await apiClient.testLlmSettings(toSaveLlmSettingsRequest(llmForm));
+      setSettingsStatus(
+        response.ok
+          ? `连接成功：${response.model} · ${response.latencyMs ?? 0}ms`
+          : response.message
+      );
+    } catch (error: unknown) {
+      setSettingsStatus(error instanceof Error ? error.message : "测试模型连接失败");
+    } finally {
+      setIsTestingSettings(false);
+    }
+  }
+
+  /**
+   * 处理用户选择的 PDF 文件。
+   * 前端立即渲染本地文件，同时上传到后端创建文档和阅读会话。
+   */
+  async function handleFileChange(event: React.ChangeEvent<HTMLInputElement>) {
+    const file = event.target.files?.[0];
+    if (!file) return;
+
+    setPdfFile(file);
+    setMessages([]);
+    setPaperCard(null);
+    setSession(null);
+    setDocument(null);
+    setIsUploading(true);
+
+    try {
+      const uploaded = await apiClient.uploadDocument(file);
+      const createdSession = await apiClient.createChatSession({
+        documentId: uploaded.document.id,
+        title: file.name
+      });
+
+      setDocument(uploaded.document);
+      setSession(createdSession);
+    } finally {
+      setIsUploading(false);
+      event.target.value = "";
+    }
+  }
+
+  /**
+   * 执行选区快捷 AI 动作。
+   * 该流程是当前产品最小闭环：真实 PDF 选中文本后，让后端生成中文解释并返回 citation。
+   */
+  async function handleSelectionAction(
+    action: PDFSelectionAction,
+    selection: SelectionContext
+  ) {
+    if (!document) return;
+
+    setIsSending(true);
+    try {
+      const response = await apiClient.runSelectionAction({
+        documentId: document.id,
+        sessionId: session?.id,
+        action: action as SelectionAction,
+        selection
+      });
+
+      setSession(response.session);
+      setMessages((current) => [...current, response.responseMessage]);
+    } finally {
+      setIsSending(false);
+    }
+  }
+
+  /**
+   * 发送右侧 AI 面板中的普通问题。
+   * 若用户未选区，则走文档级问答；后端会通过 RAG 检索当前文档 chunk。
+   */
+  async function handleSend() {
+    if (!document || !draft.trim()) return;
+
+    const activeSession =
+      session ??
+      (await apiClient.createChatSession({
+        documentId: document.id,
+        title: document.title
+      }));
+
+    setSession(activeSession);
+    setIsSending(true);
+    try {
+      const response = await apiClient.sendChatMessage(activeSession.id, {
+        documentId: document.id,
+        message: draft.trim(),
+        mode: "document"
+      });
+      setMessages((current) => [
+        ...current,
+        response.userMessage,
+        response.assistantMessage
+      ]);
+      setDraft("");
+    } finally {
+      setIsSending(false);
+    }
+  }
+
+  /**
+   * 生成结构化论文卡片。
+   * 这是 M4 的产品入口，用于让学生快速看到研究问题、贡献、方法和局限。
+   */
+  async function handleGeneratePaperCard() {
+    if (!document) return;
+
+    setIsSending(true);
+    try {
+      const response = await apiClient.generatePaperCard(document.id);
+      setPaperCard(response.card);
+      setMessages((current) => [...current, response.message]);
+    } finally {
+      setIsSending(false);
+    }
+  }
+
+  return (
+    <main className="h-screen bg-[#eef1f7] p-6 text-ink">
+      <input
+        id="readmind-pdf-file-input"
+        className="hidden"
+        type="file"
+        accept="application/pdf,.pdf"
+        onChange={(event) => void handleFileChange(event)}
+      />
+      <div className="mx-auto grid h-full max-w-[1680px] grid-cols-[280px_minmax(520px,1fr)_430px] overflow-hidden rounded-lg border border-line bg-white shadow-soft">
+        <LeftSidebar
+          connectionLabel={connectionLabel}
+          isUploading={isUploading}
+          onOpenSettings={openSettingsPanel}
+        />
+        <PDFWorkspace
+          document={document}
+          file={pdfFile}
+          scale={scale}
+          targetPage={targetPage}
+          pageState={pageState}
+          onScaleChange={setScale}
+          onPageChange={handlePdfPageChange}
+          onSelectionAction={handleSelectionAction}
+        />
+        <AIAssistantPanel
+          document={document}
+          messages={messages}
+          paperCard={paperCard}
+          draft={draft}
+          isSending={isSending}
+          onDraftChange={setDraft}
+          onSend={handleSend}
+          onGeneratePaperCard={handleGeneratePaperCard}
+          onCitationClick={setTargetPage}
+        />
+      </div>
+      {isSettingsOpen && (
+        <SettingsDialog
+          presets={providerPresets}
+          form={llmForm}
+          status={settingsStatus}
+          isSaving={isSavingSettings}
+          isTesting={isTestingSettings}
+          onClose={() => setIsSettingsOpen(false)}
+          onProviderChange={handleProviderChange}
+          onFormChange={setLlmForm}
+          onSave={() => void handleSaveSettings()}
+          onTest={() => void handleTestSettings()}
+        />
+      )}
+    </main>
+  );
+}
+
+/**
+ * 左侧栏 props。
+ * connectionLabel 由主组件计算，设置入口用于打开模型配置面板。
+ */
+interface SidebarProps {
+  connectionLabel: string;
+  isUploading: boolean;
+  onOpenSettings: () => void;
+}
+
+/**
+ * 左侧导航栏。
+ * 展示应用身份、API 连接状态、打开 PDF 入口和文档大纲，后续会接真实最近文件和 outline。
+ */
+function LeftSidebar({
+  connectionLabel,
+  isUploading,
+  onOpenSettings
+}: SidebarProps) {
+  return (
+    <aside className="flex min-w-0 flex-col border-r border-line bg-panel">
+      <div className="flex h-16 items-center gap-3 border-b border-line px-6">
+        <div className="flex size-8 items-center justify-center rounded-md bg-brand text-white">
+          <Bot size={18} />
+        </div>
+        <div>
+          <div className="text-sm font-semibold">AI 阅读助手</div>
+          <div className="truncate text-xs text-muted">{connectionLabel}</div>
+        </div>
+      </div>
+
+      <div className="space-y-6 px-5 py-6">
+        <label
+          className={`flex h-12 w-full items-center justify-center gap-2 rounded-md bg-[#202232] text-sm font-semibold text-white transition hover:bg-[#2b2e42] ${
+            isUploading ? "cursor-not-allowed opacity-70" : "cursor-pointer"
+          }`}
+          htmlFor={isUploading ? undefined : "readmind-pdf-file-input"}
+        >
+          <FilePlus2 size={18} />
+          {isUploading ? "上传索引中..." : "打开 PDF"}
+        </label>
+
+        <nav className="space-y-1 text-sm">
+          <SidebarItem icon={<Clock3 size={18} />} label="最近文件" />
+          <SidebarItem icon={<Star size={18} />} label="我的收藏" />
+          <SidebarItem icon={<StickyNote size={18} />} label="笔记记录" />
+          <SidebarItem
+            icon={<Settings size={18} />}
+            label="设置"
+            onClick={onOpenSettings}
+          />
+        </nav>
+
+        <div className="h-px bg-line" />
+
+        <section>
+          <h2 className="mb-4 text-sm font-semibold">文档大纲</h2>
+          <div className="space-y-2 text-sm">
+            {sampleOutline.map((item) => (
+              <button
+                key={item.label}
+                className={`flex w-full items-center gap-3 rounded-md px-2 py-1.5 text-left ${
+                  item.active ? "text-brand" : "text-[#303747]"
+                }`}
+                style={{ paddingLeft: item.level === 2 ? 28 : 8 }}
+              >
+                <span className="truncate">{item.label}</span>
+              </button>
+            ))}
+          </div>
+        </section>
+      </div>
+    </aside>
+  );
+}
+
+/**
+ * 左侧导航项。
+ * 统一图标和文字布局，避免每个导航入口重复 Tailwind 结构。
+ */
+function SidebarItem({
+  icon,
+  label,
+  onClick
+}: {
+  icon: React.ReactNode;
+  label: string;
+  onClick?: () => void;
+}) {
+  return (
+    <button
+      className="flex h-10 w-full items-center gap-3 rounded-md px-2 text-[#303747] transition hover:bg-white"
+      onClick={onClick}
+    >
+      {icon}
+      <span>{label}</span>
+    </button>
+  );
+}
+
+/**
+ * PDF 阅读工作区。
+ * 承载真实 PDF.js 阅读器、缩放控制和当前页状态显示。
+ */
+function PDFWorkspace({
+  document,
+  file,
+  scale,
+  targetPage,
+  pageState,
+  onScaleChange,
+  onPageChange,
+  onSelectionAction
+}: {
+  document: Document | null;
+  file: File | null;
+  scale: number;
+  targetPage: number | null;
+  pageState: { page: number; pageCount: number };
+  onScaleChange: (scale: number) => void;
+  onPageChange: (page: number, pageCount: number) => void;
+  onSelectionAction: (action: PDFSelectionAction, selection: SelectionContext) => void;
+}) {
+  return (
+    <section className="flex min-h-0 min-w-0 flex-col bg-white">
+      <header className="flex h-16 items-center justify-between border-b border-line px-8">
+        <div className="flex min-w-0 items-center gap-3">
+          <span className="truncate text-sm font-medium">
+            {document?.fileName ?? file?.name ?? "未打开 PDF"}
+          </span>
+          {document && (
+            <span className="rounded border border-line px-2 py-1 text-xs text-muted">
+              {document.status}
+            </span>
+          )}
+        </div>
+        <div className="flex items-center gap-5 text-sm text-[#202232]">
+          <span>
+            {pageState.page || 0} / {pageState.pageCount || 0}
+          </span>
+          <button
+            className="rounded p-1 hover:bg-panel"
+            aria-label="Zoom out"
+            onClick={() => onScaleChange(Math.max(0.65, Number((scale - 0.1).toFixed(2))))}
+          >
+            <Minus size={16} />
+          </button>
+          <button
+            className="rounded p-1 hover:bg-panel"
+            aria-label="Zoom in"
+            onClick={() => onScaleChange(Math.min(2.2, Number((scale + 0.1).toFixed(2))))}
+          >
+            <Plus size={16} />
+          </button>
+          <span className="rounded-md border border-line px-3 py-1.5">
+            {Math.round(scale * 100)}%
+          </span>
+          <button className="rounded p-1 hover:bg-panel" aria-label="Search">
+            <Search size={17} />
+          </button>
+        </div>
+      </header>
+
+      <div className="min-h-0 flex-1">
+        <PDFViewer
+          file={file}
+          scale={scale}
+          targetPage={targetPage}
+          onPageChange={onPageChange}
+          onSelectionAction={onSelectionAction}
+        />
+      </div>
+    </section>
+  );
+}
+
+/**
+ * AI 助手面板 props。
+ * 由主组件提供当前文档、消息列表、输入框状态和发送回调。
+ */
+interface AssistantProps {
+  document: Document | null;
+  messages: ChatMessage[];
+  paperCard: PaperCard | null;
+  draft: string;
+  isSending: boolean;
+  onDraftChange: (value: string) => void;
+  onSend: () => void;
+  onGeneratePaperCard: () => void;
+  onCitationClick: (page: number) => void;
+}
+
+/**
+ * 右侧 AI 助手面板。
+ * 展示推荐问题、用户/助手消息和 citation 标签，并把输入提交交给 App 统一处理。
+ */
+function AIAssistantPanel({
+  document,
+  messages,
+  paperCard,
+  draft,
+  isSending,
+  onDraftChange,
+  onSend,
+  onGeneratePaperCard,
+  onCitationClick
+}: AssistantProps) {
+  return (
+    <aside className="flex min-h-0 min-w-0 flex-col border-l border-line bg-white">
+      <header className="flex h-16 items-center justify-between border-b border-line px-6">
+        <div className="text-sm font-semibold">AI 助手</div>
+        <div className="text-xs text-muted">{document?.status ?? "no document"}</div>
+      </header>
+
+      <div className="flex-1 space-y-5 overflow-auto px-5 py-6">
+        <div className="rounded-lg border border-line bg-white p-4">
+          <div className="mb-4 flex items-center gap-3">
+            <div className="flex size-10 items-center justify-center rounded-full bg-[#ecebff] text-brand">
+              <Bot size={20} />
+            </div>
+            <div>
+              <div className="text-sm font-semibold">你好，我是你的 AI 阅读助手</div>
+              <div className="mt-1 text-sm text-muted">
+                选中 PDF 文本可解释、翻译或总结，也可以直接问整篇论文。
+              </div>
+            </div>
+          </div>
+          <div className="grid gap-2">
+            {["这篇论文的主要创新点是什么？", "解释 Transformer 架构", "总结当前论文的方法部分", "这篇文章有什么局限？"].map(
+              (prompt) => (
+                <button
+                  key={prompt}
+                  className="rounded-md border border-line px-3 py-2 text-left text-sm hover:border-brand"
+                  onClick={() => onDraftChange(prompt)}
+                >
+                  {prompt}
+                </button>
+              )
+            )}
+          </div>
+          <button
+            className="mt-3 flex h-10 w-full items-center justify-center rounded-md bg-[#202232] text-sm font-semibold text-white transition hover:bg-[#2b2e42] disabled:cursor-not-allowed disabled:opacity-60"
+            disabled={!document || isSending}
+            onClick={() => void onGeneratePaperCard()}
+          >
+            生成论文卡片
+          </button>
+        </div>
+
+        {paperCard && (
+          <PaperCardPanel card={paperCard} onCitationClick={onCitationClick} />
+        )}
+
+        {messages.map((message) => (
+          <div
+            key={message.id}
+            className={`rounded-lg border p-4 text-sm leading-6 ${
+              message.role === "user"
+                ? "ml-10 border-brand bg-brand text-white"
+                : "mr-7 border-line bg-white"
+            }`}
+          >
+            <p>{message.content}</p>
+            {message.citations.length > 0 && (
+              <div className="mt-3 flex flex-wrap gap-2">
+                {message.citations.map((citation, index) => (
+                  <button
+                    key={`${message.id}-${index}-${citation.page}-${citation.chunkId ?? citation.quote ?? "citation"}`}
+                    className="rounded border border-line bg-panel px-2 py-1 text-xs text-[#303747] hover:border-brand hover:text-brand"
+                    onClick={() => onCitationClick(citation.page)}
+                  >
+                    p.{citation.page} {citation.sectionTitle}
+                  </button>
+                ))}
+              </div>
+            )}
+          </div>
+        ))}
+      </div>
+
+      <div className="border-t border-line p-5">
+        <div className="flex items-center gap-3 rounded-lg border border-line bg-white p-2">
+          <input
+            className="min-w-0 flex-1 px-2 text-sm outline-none"
+            value={draft}
+            placeholder="有什么问题尽管问我..."
+            onChange={(event) => onDraftChange(event.target.value)}
+            onKeyDown={(event) => {
+              if (event.key === "Enter") void onSend();
+            }}
+          />
+          <button
+            className="flex size-10 items-center justify-center rounded-md bg-brand text-white disabled:cursor-not-allowed disabled:opacity-50"
+            disabled={!document || !draft.trim() || isSending}
+            onClick={() => void onSend()}
+            aria-label="Send"
+          >
+            <Send size={18} />
+          </button>
+        </div>
+      </div>
+    </aside>
+  );
+}
+
+/**
+ * 论文卡片面板。
+ * 展示结构化摘要，并保留每个章节的引用跳转入口。
+ */
+function PaperCardPanel({
+  card,
+  onCitationClick
+}: {
+  card: PaperCard;
+  onCitationClick: (page: number) => void;
+}) {
+  const sections = [
+    card.researchQuestion,
+    card.contributions,
+    card.method,
+    card.experiments,
+    card.limitations,
+    card.recommendedSections
+  ];
+
+  return (
+    <section className="rounded-lg border border-line bg-[#fbfbfd] p-4">
+      <div className="mb-3 text-sm font-semibold">论文卡片 · {card.title}</div>
+      <div className="space-y-3">
+        {sections.map((section) => (
+          <div key={section.title} className="rounded-md border border-line bg-white p-3">
+            <div className="text-xs font-semibold text-brand">{section.title}</div>
+            <p className="mt-2 text-sm leading-6 text-[#303747]">{section.content}</p>
+            {section.citations.length > 0 && (
+              <div className="mt-2 flex flex-wrap gap-2">
+                {section.citations.map((citation, index) => (
+                  <button
+                    key={`${section.title}-${index}-${citation.page}-${citation.chunkId ?? citation.quote ?? "citation"}`}
+                    className="rounded border border-line bg-panel px-2 py-1 text-xs text-[#303747] hover:border-brand hover:text-brand"
+                    onClick={() => onCitationClick(citation.page)}
+                  >
+                    p.{citation.page}
+                  </button>
+                ))}
+              </div>
+            )}
+          </div>
+        ))}
+      </div>
+    </section>
+  );
+}
+
+/**
+ * AI 模型设置表单状态。
+ * apiKey 是用户当前输入的临时值，已保存密钥只通过 hasApiKey 提示，不回填明文。
+ */
+interface LlmSettingsForm {
+  providerId: LlmProviderId;
+  protocol: "openai-compatible" | "custom";
+  apiStyle: "chat-completions" | "responses";
+  baseUrl: string;
+  chatModel: string;
+  reasoningModel: string;
+  longContextModel: string;
+  embeddingModel: string;
+  rerankModel: string;
+  apiKey: string;
+  clearApiKey: boolean;
+  hasApiKey: boolean;
+}
+
+/**
+ * 模型设置弹窗 props。
+ * 上层负责 API 调用和状态持久化，弹窗只处理表单输入和用户动作。
+ */
+interface SettingsDialogProps {
+  presets: LlmProviderPreset[];
+  form: LlmSettingsForm;
+  status: string | null;
+  isSaving: boolean;
+  isTesting: boolean;
+  onClose: () => void;
+  onProviderChange: (providerId: LlmProviderId) => void;
+  onFormChange: React.Dispatch<React.SetStateAction<LlmSettingsForm>>;
+  onSave: () => void;
+  onTest: () => void;
+}
+
+/**
+ * AI 模型设置弹窗。
+ * 允许用户选择国产模型预设，也允许覆盖 Base URL、模型名和 API Key。
+ */
+function SettingsDialog({
+  presets,
+  form,
+  status,
+  isSaving,
+  isTesting,
+  onClose,
+  onProviderChange,
+  onFormChange,
+  onSave,
+  onTest
+}: SettingsDialogProps) {
+  const activePreset = presets.find((preset) => preset.id === form.providerId);
+
+  /** 更新单个表单字段，避免每个 input 重复展开状态对象。 */
+  function updateField<K extends keyof LlmSettingsForm>(key: K, value: LlmSettingsForm[K]) {
+    onFormChange((current) => ({ ...current, [key]: value }));
+  }
+
+  return (
+    <div className="fixed inset-0 z-[80] flex items-center justify-center bg-black/35 px-6">
+      <section className="flex max-h-[88vh] w-full max-w-3xl flex-col overflow-hidden rounded-lg bg-white shadow-[0_24px_80px_rgba(15,23,42,0.22)]">
+        <header className="flex h-16 items-center justify-between border-b border-line px-6">
+          <div>
+            <div className="text-sm font-semibold">AI 模型设置</div>
+            <div className="mt-1 text-xs text-muted">
+              选择国产模型或自定义 OpenAI-compatible 接口
+            </div>
+          </div>
+          <button
+            className="rounded-md border border-line px-3 py-1.5 text-sm hover:border-brand"
+            onClick={onClose}
+          >
+            关闭
+          </button>
+        </header>
+
+        <div className="min-h-0 flex-1 overflow-auto px-6 py-5">
+          <div className="grid gap-4 md:grid-cols-[220px_1fr]">
+            <aside className="space-y-2">
+              {presets.map((preset) => (
+                <button
+                  key={preset.id}
+                  className={`w-full rounded-md border px-3 py-2 text-left text-sm transition ${
+                    form.providerId === preset.id
+                      ? "border-brand bg-[#f1efff] text-brand"
+                      : "border-line hover:border-brand"
+                  }`}
+                  onClick={() => onProviderChange(preset.id)}
+                >
+                  <div className="font-semibold">{preset.name}</div>
+                  <div className="mt-0.5 text-xs text-muted">{preset.vendor}</div>
+                </button>
+              ))}
+            </aside>
+
+            <div className="space-y-4">
+              {activePreset && (
+                <div className="rounded-md border border-line bg-[#fbfbfd] p-3 text-sm leading-6 text-[#303747]">
+                  {activePreset.note}
+                  <div className="mt-2 flex flex-wrap gap-2 text-xs">
+                    {activePreset.supportsStreaming && <CapabilityTag label="流式" />}
+                    {activePreset.supportsToolCalls && <CapabilityTag label="工具调用" />}
+                    {activePreset.supportsVision && <CapabilityTag label="视觉" />}
+                    {activePreset.supportsEmbedding && <CapabilityTag label="Embedding" />}
+                  </div>
+                </div>
+              )}
+
+                <FieldLabel label="Base URL">
+                <input
+                  className="h-10 w-full rounded-md border border-line px-3 text-sm outline-none focus:border-brand"
+                  value={form.baseUrl}
+                  onChange={(event) => updateField("baseUrl", event.target.value)}
+                />
+              </FieldLabel>
+
+              <FieldLabel label="API 类型">
+                <input
+                  className="h-10 w-full rounded-md border border-line bg-[#fbfbfd] px-3 text-sm text-muted outline-none"
+                  value={form.apiStyle === "responses" ? "Responses API" : "Chat Completions"}
+                  readOnly
+                />
+              </FieldLabel>
+
+              <div className="grid gap-4 md:grid-cols-2">
+                <FieldLabel label="聊天模型">
+                  <input
+                    className="h-10 w-full rounded-md border border-line px-3 text-sm outline-none focus:border-brand"
+                    value={form.chatModel}
+                    onChange={(event) => updateField("chatModel", event.target.value)}
+                  />
+                </FieldLabel>
+                <FieldLabel label="推理模型">
+                  <input
+                    className="h-10 w-full rounded-md border border-line px-3 text-sm outline-none focus:border-brand"
+                    value={form.reasoningModel}
+                    placeholder="为空则复用聊天模型"
+                    onChange={(event) => updateField("reasoningModel", event.target.value)}
+                  />
+                </FieldLabel>
+                <FieldLabel label="长上下文模型">
+                  <input
+                    className="h-10 w-full rounded-md border border-line px-3 text-sm outline-none focus:border-brand"
+                    value={form.longContextModel}
+                    placeholder="用于论文卡片和全文总结"
+                    onChange={(event) => updateField("longContextModel", event.target.value)}
+                  />
+                </FieldLabel>
+                <FieldLabel label="Embedding 模型">
+                  <input
+                    className="h-10 w-full rounded-md border border-line px-3 text-sm outline-none focus:border-brand"
+                    value={form.embeddingModel}
+                    placeholder="后续 RAG 向量检索使用"
+                    onChange={(event) => updateField("embeddingModel", event.target.value)}
+                  />
+                </FieldLabel>
+              </div>
+
+              <FieldLabel label="API Key">
+                <input
+                  className="h-10 w-full rounded-md border border-line px-3 text-sm outline-none focus:border-brand"
+                  type="password"
+                  value={form.apiKey}
+                  placeholder={form.hasApiKey ? "已保存密钥；留空表示继续使用" : "请输入供应商 API Key"}
+                  onChange={(event) => updateField("apiKey", event.target.value)}
+                />
+              </FieldLabel>
+
+              <label className="flex items-center gap-2 text-sm text-[#303747]">
+                <input
+                  type="checkbox"
+                  checked={form.clearApiKey}
+                  onChange={(event) => updateField("clearApiKey", event.target.checked)}
+                />
+                删除已保存 API Key
+              </label>
+
+              {status && (
+                <div className="rounded-md border border-line bg-[#fbfbfd] px-3 py-2 text-sm leading-6 text-[#303747]">
+                  {status}
+                </div>
+              )}
+            </div>
+          </div>
+        </div>
+
+        <footer className="flex h-16 items-center justify-end gap-3 border-t border-line px-6">
+          <button
+            className="rounded-md border border-line px-4 py-2 text-sm hover:border-brand disabled:cursor-not-allowed disabled:opacity-60"
+            disabled={isTesting}
+            onClick={onTest}
+          >
+            {isTesting ? "测试中..." : "测试连接"}
+          </button>
+          <button
+            className="rounded-md bg-[#202232] px-4 py-2 text-sm font-semibold text-white hover:bg-[#2b2e42] disabled:cursor-not-allowed disabled:opacity-60"
+            disabled={isSaving}
+            onClick={onSave}
+          >
+            {isSaving ? "保存中..." : "保存配置"}
+          </button>
+        </footer>
+      </section>
+    </div>
+  );
+}
+
+/**
+ * 模型能力标签。
+ * 用简短标签提示供应商是否适合流式、工具调用、视觉或 embedding 场景。
+ */
+function CapabilityTag({ label }: { label: string }) {
+  return (
+    <span className="rounded border border-line bg-white px-2 py-0.5 text-[#303747]">
+      {label}
+    </span>
+  );
+}
+
+/**
+ * 表单字段标签容器。
+ * 统一设置页字段间距和标签样式，避免每个字段重复布局代码。
+ */
+function FieldLabel({ label, children }: { label: string; children: React.ReactNode }) {
+  return (
+    <label className="block">
+      <span className="mb-1.5 block text-xs font-semibold text-[#303747]">{label}</span>
+      {children}
+    </label>
+  );
+}
+
+/**
+ * 创建空模型设置表单。
+ * 在后端配置尚未加载时提供稳定默认值，防止设置弹窗渲染时出现空引用。
+ */
+function createEmptyLlmForm(): LlmSettingsForm {
+  return {
+    providerId: "deepseek",
+    protocol: "openai-compatible",
+    apiStyle: "chat-completions",
+    baseUrl: "https://api.deepseek.com",
+    chatModel: "deepseek-chat",
+    reasoningModel: "deepseek-reasoner",
+    longContextModel: "deepseek-chat",
+    embeddingModel: "",
+    rerankModel: "",
+    apiKey: "",
+    clearApiKey: false,
+    hasApiKey: false
+  };
+}
+
+/**
+ * 把后端脱敏配置转换为前端表单状态。
+ * API Key 不回填，避免用户打开设置页时暴露本地已保存密钥。
+ */
+function toLlmSettingsForm(settings: LlmSettings): LlmSettingsForm {
+  return {
+    providerId: settings.providerId,
+    protocol: settings.protocol,
+    apiStyle: settings.apiStyle,
+    baseUrl: settings.baseUrl,
+    chatModel: settings.chatModel,
+    reasoningModel: settings.reasoningModel ?? "",
+    longContextModel: settings.longContextModel ?? "",
+    embeddingModel: settings.embeddingModel ?? "",
+    rerankModel: settings.rerankModel ?? "",
+    apiKey: "",
+    clearApiKey: false,
+    hasApiKey: settings.hasApiKey
+  };
+}
+
+/**
+ * 把前端表单转换为保存请求。
+ * 空字符串会在后端归一化为未配置，apiKey 为空时后端保留已有密钥。
+ */
+function toSaveLlmSettingsRequest(form: LlmSettingsForm) {
+  return {
+    providerId: form.providerId,
+    protocol: form.protocol,
+    apiStyle: form.apiStyle,
+    baseUrl: form.baseUrl,
+    chatModel: form.chatModel,
+    reasoningModel: form.reasoningModel,
+    longContextModel: form.longContextModel,
+    embeddingModel: form.embeddingModel,
+    rerankModel: form.rerankModel,
+    apiKey: form.apiKey || undefined,
+    clearApiKey: form.clearApiKey
+  };
+}

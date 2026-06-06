@@ -1,0 +1,20 @@
+{
+  "name": "readmind",
+  "version": "0.1.0",
+  "private": true,
+  "description": "AI-assisted paper reading desktop app and backend services.",
+  "packageManager": "pnpm@9.15.0",
+  "scripts": {
+    "dev": "corepack pnpm --parallel --stream -r dev",
+    "dev:api": "corepack pnpm --filter @readmind/api dev",
+    "dev:desktop": "corepack pnpm --filter @readmind/desktop dev",
+    "build": "corepack pnpm -r build",
+    "typecheck": "corepack pnpm -r typecheck",
+    "lint": "corepack pnpm -r lint",
+    "db:generate": "corepack pnpm --filter @readmind/db prisma:generate",
+    "db:push": "corepack pnpm --filter @readmind/db prisma:push"
+  },
+  "devDependencies": {
+    "typescript": "^5.8.3"
+  }
+}

@@ -1,0 +1,32 @@
+# 依赖目录和包管理器缓存
+node_modules/
+.pnpm-store/
+
+# TypeScript、Vite、NestJS、workspace package 构建产物
+dist/
+apps/*/dist/
+packages/*/dist/
+
+# Tauri / Rust 构建产物
+apps/desktop/src-tauri/target/
+apps/desktop/src-tauri/Cargo.lock
+
+# 本地环境变量和编辑器临时文件
+.env
+.env.*
+!.env.example
+*.log
+
+# 本地开发数据，包含上传论文和脱敏前的模型配置文件
+storage/
+apps/api/storage/
+
+# IDE 本地配置
+.idea/
+
+# 根目录临时截图
+/*.png
+
+# 系统文件
+Thumbs.db
+.DS_Store
