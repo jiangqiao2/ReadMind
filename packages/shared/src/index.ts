@@ -175,12 +175,13 @@ export const SelectionContextSchema = z.object({
 
 /**
  * 发送聊天消息请求。
- * documentId 明确问题作用域，selection 用于选区解释和页内追问。
+ * documentId 明确问题作用域，selections 用于多段选区追问；selection 保留为旧客户端兼容入口。
  */
 export const SendChatMessageRequestSchema = z.object({
   documentId: z.string(),
   message: z.string().min(1),
   mode: z.enum(["selection", "page", "document"]).default("document"),
+  selections: z.array(SelectionContextSchema).optional(),
   selection: SelectionContextSchema.optional()
 });
 
@@ -191,32 +192,6 @@ export const SendChatMessageRequestSchema = z.object({
 export const SendChatMessageResponseSchema = z.object({
   userMessage: ChatMessageSchema,
   assistantMessage: ChatMessageSchema
-});
-
-/**
- * 选区 AI 快捷动作。
- * 这些动作会共享同一段选区上下文，但系统提示和回答目标不同。
- */
-export const SelectionActionSchema = z.enum(["explain", "translate", "summarize", "note"]);
-
-/**
- * 选区 AI 请求。
- * 桌面端选中文本后调用，用于解释、翻译、总结或生成笔记。
- */
-export const SelectionActionRequestSchema = z.object({
-  documentId: z.string(),
-  sessionId: z.string().optional(),
-  action: SelectionActionSchema,
-  selection: SelectionContextSchema
-});
-
-/**
- * 选区 AI 响应。
- * responseMessage 可直接追加到聊天面板，session 用于首次动作自动创建会话。
- */
-export const SelectionActionResponseSchema = z.object({
-  session: ChatSessionSchema,
-  responseMessage: ChatMessageSchema
 });
 
 /**
@@ -466,12 +441,6 @@ export type SelectionContext = z.infer<typeof SelectionContextSchema>;
 export type SendChatMessageRequest = z.infer<typeof SendChatMessageRequestSchema>;
 /** 发送聊天消息响应类型。 */
 export type SendChatMessageResponse = z.infer<typeof SendChatMessageResponseSchema>;
-/** 选区快捷动作类型。 */
-export type SelectionAction = z.infer<typeof SelectionActionSchema>;
-/** 选区 AI 请求类型。 */
-export type SelectionActionRequest = z.infer<typeof SelectionActionRequestSchema>;
-/** 选区 AI 响应类型。 */
-export type SelectionActionResponse = z.infer<typeof SelectionActionResponseSchema>;
 /** 论文卡片章节类型。 */
 export type PaperCardSection = z.infer<typeof PaperCardSectionSchema>;
 /** 论文卡片类型。 */

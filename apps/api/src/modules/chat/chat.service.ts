@@ -6,8 +6,7 @@ import type {
   CreateChatSessionRequest,
   GeneratePaperCardRequest,
   GeneratePaperCardResponse,
-  SelectionActionRequest,
-  SelectionActionResponse,
+  SelectionContext,
   SendChatMessageRequest,
   SendChatMessageResponse
 } from "@readmind/shared";
@@ -63,7 +62,7 @@ export class ChatService {
       documentId: input.documentId,
       sessionId: session.id,
       message: input.message,
-      selection: input.selection
+      selections: normalizeMessageSelections(input)
     });
 
     const assistantMessage = await this.createAssistantMessage(
@@ -75,38 +74,6 @@ export class ChatService {
     return {
       userMessage: toMessageDto(userMessage),
       assistantMessage
-    };
-  }
-
-  /**
-   * 执行 PDF 选区快捷动作并保存为助手消息。
-   * 没有 sessionId 时自动创建会话，降低第一次选中文本的交互成本。
-   */
-  async runSelectionAction(input: SelectionActionRequest): Promise<SelectionActionResponse> {
-    const session = input.sessionId
-      ? await this.ensureSession(input.sessionId)
-      : await this.prisma.chatSession.create({
-          data: {
-            documentId: input.documentId,
-            title: "Selection reading"
-          }
-        });
-
-    const agentAnswer = await this.agentsService.answerSelectionAction(
-      input.documentId,
-      input.action,
-      input.selection
-    );
-
-    const responseMessage = await this.createAssistantMessage(
-      session.id,
-      agentAnswer.answer,
-      agentAnswer.citations
-    );
-
-    return {
-      session: toSessionDto(session),
-      responseMessage
     };
   }
 
@@ -194,6 +161,13 @@ export class ChatService {
 
     return toMessageDto(message);
   }
+}
+
+function normalizeMessageSelections(input: SendChatMessageRequest): SelectionContext[] | undefined {
+  if (input.selections && input.selections.length > 0) {
+    return input.selections;
+  }
+  return input.selection ? [input.selection] : undefined;
 }
 
 /**

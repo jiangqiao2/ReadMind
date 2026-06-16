@@ -1,5 +1,5 @@
 import { Inject, Injectable } from "@nestjs/common";
-import type { Citation, PaperCard, SelectionAction, SelectionContext } from "@readmind/shared";
+import type { Citation, PaperCard, SelectionContext } from "@readmind/shared";
 import { SettingsService } from "../settings/settings.service.js";
 
 /**
@@ -21,46 +21,26 @@ export class LlmProviderService {
   constructor(@Inject(SettingsService) private readonly settingsService: SettingsService) {}
 
   /**
-   * 针对 PDF 选区生成中文解释、翻译、总结或笔记。
-   * 选区场景不走全文 RAG，重点是忠实解释用户选中的原文。
-   */
-  async generateSelectionAnswer(
-    action: SelectionAction,
-    selection: SelectionContext
-  ): Promise<string> {
-    const instruction = selectionInstruction(action);
-    return this.generateAnswer({
-      instruction,
-      userMessage: `页码：${selection.page}\n选中文本：\n${selection.text}`,
-      citations: [
-        {
-          documentId: "",
-          page: selection.page,
-          quote: selection.text
-        }
-      ]
-    });
-  }
-
-  /**
    * 基于 PDF 选区回答用户的自由追问。
    * 与快捷“解释”不同，这里优先满足用户在输入框中补充的具体问题。
    */
   async generateSelectionQuestionAnswer(
     question: string,
-    selection: SelectionContext
+    selections: SelectionContext[]
   ): Promise<string> {
+    const context = selections
+      .map((selection, index) => `引用 ${index + 1}，第 ${selection.page} 页：\n${selection.text}`)
+      .join("\n\n");
+
     return this.generateAnswer({
       instruction:
-        "你是 ReadMind 的论文阅读助手。请只基于用户选中的论文文本，用中文回答用户问题；如果选中文本不足以回答，请明确说明缺少依据。",
-      userMessage: `问题：${question}\n\n页码：${selection.page}\n选中文本：\n${selection.text}`,
-      citations: [
-        {
-          documentId: "",
-          page: selection.page,
-          quote: selection.text
-        }
-      ]
+        "你是 ReadMind 的论文阅读助手。请只基于用户选中的论文引用文本，用中文回答用户问题；如果引用文本不足以回答，请明确说明缺少依据。",
+      userMessage: `${context}\n\n用户问题：${question}`,
+      citations: selections.map((selection) => ({
+        documentId: "",
+        page: selection.page,
+        quote: selection.text
+      }))
     });
   }
 
@@ -174,22 +154,6 @@ export class LlmProviderService {
 
     return content || fallbackAnswer(input.userMessage);
   }
-}
-
-/**
- * 把选区动作映射为模型指令。
- * 指令保持短而明确，降低国内模型在局部任务上发散的概率。
- */
-function selectionInstruction(action: SelectionAction): string {
-  const instructions: Record<SelectionAction, string> = {
-    explain:
-      "你是论文阅读助手。请用中文解释用户选中的英文论文内容，说明关键术语和这段话在论文里的作用。",
-    translate: "请把用户选中的论文文本翻译成准确、自然的中文，保留必要学术术语。",
-    summarize: "请用中文概括用户选中文本的核心意思，控制在 3 条要点以内。",
-    note: "请根据用户选中的论文文本生成一条中文学习笔记，便于之后复习。"
-  };
-
-  return instructions[action];
 }
 
 /**

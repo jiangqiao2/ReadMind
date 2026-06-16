@@ -10,7 +10,8 @@ import {
   Send,
   Settings,
   Star,
-  StickyNote
+  StickyNote,
+  X
 } from "lucide-react";
 import { useCallback, useEffect, useMemo, useState } from "react";
 import type {
@@ -22,11 +23,10 @@ import type {
   LlmProviderId,
   LlmProviderPreset,
   LlmSettings,
-  SelectionAction,
   SelectionContext
 } from "@readmind/shared";
 import { apiClient } from "../api/client";
-import { PDFViewer, type PDFSelectionAction } from "./PDFViewer";
+import { PDFViewer } from "./PDFViewer";
 
 /**
  * 静态文档大纲示例。
@@ -43,10 +43,6 @@ const sampleOutline = [
   { level: 1, label: "5 Conclusion" }
 ];
 
-function formatSelectionDraft(selection: SelectionContext): string {
-  return `引用第 ${selection.page} 页选中文本：\n${selection.text}\n\n我的问题：`;
-}
-
 function createLocalDocument(file: File): Document {
   const now = new Date().toISOString();
   return {
@@ -61,7 +57,7 @@ function createLocalDocument(file: File): Document {
 
 /**
  * 桌面端主界面。
- * 负责组织 PDF 文件打开、上传索引、选区 AI 动作和右侧聊天面板状态。
+ * 负责组织 PDF 文件打开、上传索引、选区上下文和右侧聊天面板状态。
  */
 export function App() {
   const [health, setHealth] = useState<HealthResponse | null>(null);
@@ -71,7 +67,7 @@ export function App() {
   const [messages, setMessages] = useState<ChatMessage[]>([]);
   const [paperCard, setPaperCard] = useState<PaperCard | null>(null);
   const [draft, setDraft] = useState("这篇论文的核心贡献是什么？");
-  const [activeSelection, setActiveSelection] = useState<SelectionContext | null>(null);
+  const [activeSelections, setActiveSelections] = useState<SelectionContext[]>([]);
   const [isSending, setIsSending] = useState(false);
   const [isUploading, setIsUploading] = useState(false);
   const [pdfFile, setPdfFile] = useState<File | null>(null);
@@ -136,13 +132,14 @@ export function App() {
     setPageState({ page, pageCount });
   }, []);
 
-  /**
-   * 用户在 PDF 中完成选区后，把原文自动放入右侧输入区。
-   * 新选区覆盖旧草稿，表示用户切换了提问上下文。
-   */
+  /** 用户在 PDF 中完成选区后，把选区作为右侧聊天的上下文引用。 */
   const handlePdfSelectionChange = useCallback((selection: SelectionContext) => {
-    setActiveSelection(selection);
-    setDraft(formatSelectionDraft(selection));
+    setActiveSelections((current) => {
+      const isDuplicate = current.some(
+        (item) => item.page === selection.page && item.text === selection.text
+      );
+      return isDuplicate ? current : [...current, selection];
+    });
   }, []);
 
   /**
@@ -230,7 +227,7 @@ export function App() {
     setPaperCard(null);
     setSession(null);
     setDocument(null);
-    setActiveSelection(null);
+    setActiveSelections([]);
     setIsUploading(true);
 
     try {
@@ -257,32 +254,6 @@ export function App() {
   }
 
   /**
-   * 执行选区快捷 AI 动作。
-   * 该流程是当前产品最小闭环：真实 PDF 选中文本后，让后端生成中文解释并返回 citation。
-   */
-  async function handleSelectionAction(
-    action: PDFSelectionAction,
-    selection: SelectionContext
-  ) {
-    if (!document) return;
-
-    setIsSending(true);
-    try {
-      const response = await apiClient.runSelectionAction({
-        documentId: document.id,
-        sessionId: session?.id,
-        action: action as SelectionAction,
-        selection
-      });
-
-      setSession(response.session);
-      setMessages((current) => [...current, response.responseMessage]);
-    } finally {
-      setIsSending(false);
-    }
-  }
-
-  /**
    * 发送右侧 AI 面板中的普通问题。
    * 若用户未选区，则走文档级问答；后端会通过 RAG 检索当前文档 chunk。
    */
@@ -302,8 +273,8 @@ export function App() {
       const response = await apiClient.sendChatMessage(activeSession.id, {
         documentId: document.id,
         message: draft.trim(),
-        mode: activeSelection ? "selection" : "document",
-        ...(activeSelection ? { selection: activeSelection } : {})
+        mode: activeSelections.length > 0 ? "selection" : "document",
+        ...(activeSelections.length > 0 ? { selections: activeSelections } : {})
       });
       setMessages((current) => [
         ...current,
@@ -311,7 +282,7 @@ export function App() {
         response.assistantMessage
       ]);
       setDraft("");
-      setActiveSelection(null);
+      setActiveSelections([]);
     } finally {
       setIsSending(false);
     }
@@ -358,15 +329,18 @@ export function App() {
           onScaleChange={setScale}
           onPageChange={handlePdfPageChange}
           onSelectionChange={handlePdfSelectionChange}
-          onSelectionAction={handleSelectionAction}
         />
         <AIAssistantPanel
           document={document}
           messages={messages}
           paperCard={paperCard}
           draft={draft}
+          activeSelections={activeSelections}
           isSending={isSending}
           onDraftChange={setDraft}
+          onRemoveSelection={(index) =>
+            setActiveSelections((current) => current.filter((_, itemIndex) => itemIndex !== index))
+          }
           onSend={handleSend}
           onGeneratePaperCard={handleGeneratePaperCard}
           onCitationClick={setTargetPage}
@@ -502,8 +476,7 @@ function PDFWorkspace({
   pageState,
   onScaleChange,
   onPageChange,
-  onSelectionChange,
-  onSelectionAction
+  onSelectionChange
 }: {
   document: Document | null;
   file: File | null;
@@ -513,7 +486,6 @@ function PDFWorkspace({
   onScaleChange: (scale: number) => void;
   onPageChange: (page: number, pageCount: number) => void;
   onSelectionChange: (selection: SelectionContext) => void;
-  onSelectionAction: (action: PDFSelectionAction, selection: SelectionContext) => void;
 }) {
   return (
     <section className="flex min-h-0 min-w-0 flex-col bg-white">
@@ -562,7 +534,6 @@ function PDFWorkspace({
           targetPage={targetPage}
           onPageChange={onPageChange}
           onSelectionChange={onSelectionChange}
-          onSelectionAction={onSelectionAction}
         />
       </div>
     </section>
@@ -578,8 +549,10 @@ interface AssistantProps {
   messages: ChatMessage[];
   paperCard: PaperCard | null;
   draft: string;
+  activeSelections: SelectionContext[];
   isSending: boolean;
   onDraftChange: (value: string) => void;
+  onRemoveSelection: (index: number) => void;
   onSend: () => void;
   onGeneratePaperCard: () => void;
   onCitationClick: (page: number) => void;
@@ -594,8 +567,10 @@ function AIAssistantPanel({
   messages,
   paperCard,
   draft,
+  activeSelections,
   isSending,
   onDraftChange,
+  onRemoveSelection,
   onSend,
   onGeneratePaperCard,
   onCitationClick
@@ -616,7 +591,7 @@ function AIAssistantPanel({
             <div>
               <div className="text-sm font-semibold">你好，我是你的 AI 阅读助手</div>
               <div className="mt-1 text-sm text-muted">
-                选中 PDF 文本可解释、翻译或总结，也可以直接问整篇论文。
+                选中 PDF 文本后可以带着引用提问，也可以直接问整篇论文。
               </div>
             </div>
           </div>
@@ -674,30 +649,68 @@ function AIAssistantPanel({
       </div>
 
       <div className="border-t border-line p-5">
-        <div className="flex items-end gap-3 rounded-lg border border-line bg-white p-2">
-          <textarea
-            className="max-h-40 min-h-[96px] min-w-0 flex-1 resize-none px-2 py-2 text-sm leading-6 outline-none"
-            value={draft}
-            placeholder="有什么问题尽管问我..."
-            onChange={(event) => onDraftChange(event.target.value)}
-            onKeyDown={(event) => {
-              if (event.key === "Enter" && !event.shiftKey) {
-                event.preventDefault();
-                void onSend();
-              }
-            }}
-          />
-          <button
-            className="flex size-10 items-center justify-center rounded-md bg-brand text-white disabled:cursor-not-allowed disabled:opacity-50"
-            disabled={!document || !draft.trim() || isSending}
-            onClick={() => void onSend()}
-            aria-label="Send"
-          >
-            <Send size={18} />
-          </button>
+        <div className="rounded-lg border border-line bg-white p-2">
+          {activeSelections.length > 0 && (
+            <SelectionReferenceChips
+              selections={activeSelections}
+              onRemove={onRemoveSelection}
+            />
+          )}
+          <div className="flex items-end gap-3">
+            <textarea
+              className="max-h-40 min-h-[96px] min-w-0 flex-1 resize-none px-2 py-2 text-sm leading-6 outline-none"
+              value={draft}
+              placeholder="有什么问题尽管问我..."
+              onChange={(event) => onDraftChange(event.target.value)}
+              onKeyDown={(event) => {
+                if (event.key === "Enter" && !event.shiftKey) {
+                  event.preventDefault();
+                  void onSend();
+                }
+              }}
+            />
+            <button
+              className="flex size-10 items-center justify-center rounded-md bg-brand text-white disabled:cursor-not-allowed disabled:opacity-50"
+              disabled={!document || !draft.trim() || isSending}
+              onClick={() => void onSend()}
+              aria-label="Send"
+            >
+              <Send size={18} />
+            </button>
+          </div>
         </div>
       </div>
     </aside>
+  );
+}
+
+function SelectionReferenceChips({
+  selections,
+  onRemove
+}: {
+  selections: SelectionContext[];
+  onRemove: (index: number) => void;
+}) {
+  return (
+    <div className="mb-2 flex flex-wrap gap-2 px-1 pt-1">
+      {selections.map((selection, index) => (
+        <div
+          key={`${selection.page}-${selection.text}`}
+          className="flex h-7 items-center gap-1.5 rounded-full border border-line bg-panel pl-2.5 pr-1 text-xs font-medium text-[#303747]"
+        >
+          <span>
+            引用 {index + 1} · p.{selection.page}
+          </span>
+          <button
+            className="flex size-5 shrink-0 items-center justify-center rounded-full text-muted hover:bg-white hover:text-[#202232]"
+            onClick={() => onRemove(index)}
+            aria-label={`删除引用 ${index + 1}`}
+          >
+            <X size={12} />
+          </button>
+        </div>
+      ))}
+    </div>
   );
 }
 

@@ -2,15 +2,12 @@ import { Body, Controller, Get, Inject, Param, Post } from "@nestjs/common";
 import {
   CreateChatSessionRequestSchema,
   GeneratePaperCardRequestSchema,
-  SelectionActionRequestSchema,
   SendChatMessageRequestSchema,
   type ChatMessage,
   type ChatSession,
   type CreateChatSessionRequest,
   type GeneratePaperCardRequest,
   type GeneratePaperCardResponse,
-  type SelectionActionRequest,
-  type SelectionActionResponse,
   type SendChatMessageRequest,
   type SendChatMessageResponse
 } from "@readmind/shared";
@@ -31,15 +28,6 @@ export class ChatController {
   @Post("sessions")
   createSession(@Body() body: CreateChatSessionRequest): Promise<ChatSession> {
     return this.chatService.createSession(CreateChatSessionRequestSchema.parse(body));
-  }
-
-  /**
-   * 执行 PDF 选区快捷 AI 动作。
-   * 如果请求没有 sessionId，service 会为当前文档自动创建一个阅读会话。
-   */
-  @Post("selection-action")
-  runSelectionAction(@Body() body: SelectionActionRequest): Promise<SelectionActionResponse> {
-    return this.chatService.runSelectionAction(SelectionActionRequestSchema.parse(body));
   }
 
   /**

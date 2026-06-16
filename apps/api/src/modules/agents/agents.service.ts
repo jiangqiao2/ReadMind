@@ -1,7 +1,7 @@
 import { Inject, Injectable } from "@nestjs/common";
 import { answerQuestion, type AgentAnswer, type AnswerQuestionInput } from "@readmind/agent-core";
 import { buildCitationContext } from "@readmind/rag-core";
-import type { PaperCard, SelectionAction, SelectionContext } from "@readmind/shared";
+import type { PaperCard, SelectionContext } from "@readmind/shared";
 import { PrismaService } from "../database/prisma.service.js";
 import { LlmProviderService } from "./llm-provider.service.js";
 
@@ -21,20 +21,19 @@ export class AgentsService {
    * 选区问题走 provider 结合用户问题和选中文本回答；文档问题先用数据库 chunk 做轻量检索。
    */
   async answerQuestion(input: AnswerQuestionInput): Promise<AgentAnswer> {
-    if (input.selection) {
+    const selections = normalizeSelections(input);
+    if (selections.length > 0) {
       const answer = await this.llmProvider.generateSelectionQuestionAnswer(
         input.message,
-        input.selection
+        selections
       );
       return {
         answer,
-        citations: [
-          {
-            documentId: input.documentId,
-            page: input.selection.page,
-            quote: input.selection.text
-          }
-        ]
+        citations: selections.map((selection) => ({
+          documentId: input.documentId,
+          page: selection.page,
+          quote: selection.text
+        }))
       };
     }
 
@@ -47,28 +46,6 @@ export class AgentsService {
     const answer = await this.llmProvider.generateDocumentAnswer(input.message, citations);
 
     return { answer, citations };
-  }
-
-  /**
-   * 执行选区快捷动作。
-   * action 决定模型指令，citation 固定指向用户选中的页码和原文。
-   */
-  async answerSelectionAction(
-    documentId: string,
-    action: SelectionAction,
-    selection: SelectionContext
-  ): Promise<AgentAnswer> {
-    const answer = await this.llmProvider.generateSelectionAnswer(action, selection);
-    return {
-      answer,
-      citations: [
-        {
-          documentId,
-          page: selection.page,
-          quote: selection.text
-        }
-      ]
-    };
   }
 
   /**
@@ -140,4 +117,11 @@ export class AgentsService {
       .sort((left, right) => right.score - left.score)
       .slice(0, 5);
   }
+}
+
+function normalizeSelections(input: AnswerQuestionInput): SelectionContext[] {
+  if (input.selections && input.selections.length > 0) {
+    return input.selections;
+  }
+  return input.selection ? [input.selection] : [];
 }

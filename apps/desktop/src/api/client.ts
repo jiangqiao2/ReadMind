@@ -11,8 +11,6 @@ import type {
   HealthResponse,
   LlmProviderPreset,
   LlmSettings,
-  SelectionActionRequest,
-  SelectionActionResponse,
   SendChatMessageRequest,
   SendChatMessageResponse,
   SaveLlmSettingsRequest,
@@ -98,12 +96,6 @@ export const apiClient = {
   /** 发送用户问题并接收 Agent 生成的助手消息。 */
   sendChatMessage: (sessionId: string, body: SendChatMessageRequest) =>
     request<SendChatMessageResponse>(`/chat/sessions/${sessionId}/messages`, {
-      method: "POST",
-      body: JSON.stringify(body)
-    }),
-  /** 对 PDF 选区执行解释、翻译、总结或做笔记动作。 */
-  runSelectionAction: (body: SelectionActionRequest) =>
-    request<SelectionActionResponse>("/chat/selection-action", {
       method: "POST",
       body: JSON.stringify(body)
     }),

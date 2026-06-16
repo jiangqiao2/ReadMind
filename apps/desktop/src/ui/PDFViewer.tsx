@@ -19,14 +19,8 @@ declare global {
 }
 
 /**
- * PDF 选区动作回调。
- * PDFViewer 只负责把浏览器 selection 转换为业务 selection，具体 AI 行为交给上层组件。
- */
-export type PDFSelectionAction = "explain" | "translate" | "summarize" | "note";
-
-/**
  * PDFViewer 对外暴露的 props。
- * file 是用户选择的本地 PDF；scale 控制渲染缩放；onSelectionAction 接收选区快捷操作。
+ * file 是用户选择的本地 PDF；scale 控制渲染缩放；onSelectionChange 接收当前 PDF 选区。
  */
 export interface PDFViewerProps {
   file: File | null;
@@ -34,7 +28,6 @@ export interface PDFViewerProps {
   targetPage: number | null;
   onPageChange: (page: number, pageCount: number) => void;
   onSelectionChange: (selection: SelectionContext) => void;
-  onSelectionAction: (action: PDFSelectionAction, selection: SelectionContext) => void;
 }
 
 /**
@@ -46,14 +39,11 @@ export function PDFViewer({
   scale,
   targetPage,
   onPageChange,
-  onSelectionChange,
-  onSelectionAction
+  onSelectionChange
 }: PDFViewerProps) {
   const [documentProxy, setDocumentProxy] = useState<PDFDocumentProxy | null>(null);
   const [pageCount, setPageCount] = useState(0);
   const [activePage, setActivePage] = useState(1);
-  const [selection, setSelection] = useState<SelectionContext | null>(null);
-  const [toolbarPosition, setToolbarPosition] = useState<{ x: number; y: number } | null>(null);
   const containerRef = useRef<HTMLDivElement | null>(null);
   const viewerRef = useRef<HTMLDivElement | null>(null);
   const pdfViewerRef = useRef<OfficialPdfViewer | null>(null);
@@ -80,7 +70,6 @@ export function PDFViewer({
     if (!file) {
       setDocumentProxy(null);
       setPageCount(0);
-      setSelection(null);
       lastNotifiedSelectionRef.current = null;
       (pdfViewerRef.current as NullableDocumentConsumer | null)?.setDocument(null);
       (linkServiceRef.current as NullableDocumentConsumer | null)?.setDocument(null);
@@ -180,24 +169,14 @@ export function PDFViewer({
    */
   useEffect(() => {
     function updateSelectionFromDocument() {
-      const nextSelection = syncBrowserSelection(
-        containerRef.current,
-        activePage,
-        setSelection,
-        setToolbarPosition
-      );
+      const nextSelection = syncBrowserSelection(containerRef.current, activePage);
       if (!nextSelection) {
         lastNotifiedSelectionRef.current = null;
       }
     }
 
     function notifySelectionFromDocument() {
-      const nextSelection = syncBrowserSelection(
-        containerRef.current,
-        activePage,
-        setSelection,
-        setToolbarPosition
-      );
+      const nextSelection = syncBrowserSelection(containerRef.current, activePage);
       notifySelection(nextSelection);
     }
 
@@ -212,15 +191,10 @@ export function PDFViewer({
 
   /**
    * 从浏览器 selection 中提取选中文本和页码。
-   * 页码通过最近的 data-page-number 容器获得，先满足选区解释的产品闭环。
+   * 页码通过最近的 data-page-number 容器获得，作为右侧聊天引用上下文。
    */
   function handleMouseUp() {
-    const nextSelection = syncBrowserSelection(
-      containerRef.current,
-      activePage,
-      setSelection,
-      setToolbarPosition
-    );
+    const nextSelection = syncBrowserSelection(containerRef.current, activePage);
     notifySelection(nextSelection);
   }
 
@@ -236,22 +210,13 @@ export function PDFViewer({
     onSelectionChangeRef.current(nextSelection);
   }
 
-  /**
-   * 点击选区工具条后把动作和选区交给上层。
-   * 这里不直接调用 API，保证 PDF 渲染组件不依赖聊天或后端状态。
-   */
-  function runAction(action: PDFSelectionAction) {
-    if (!selection) return;
-    onSelectionAction(action, selection);
-  }
-
   if (!file) {
     return (
       <div className="flex h-full items-center justify-center bg-[#fbfbfd] px-8 text-center">
         <div className="max-w-sm">
           <div className="text-lg font-semibold">打开一篇 PDF 论文</div>
           <p className="mt-3 text-sm leading-6 text-muted">
-            选择本地 PDF 后，这里会渲染真实页面、文本层和选区工具条。
+            选择本地 PDF 后，这里会渲染真实页面、文本层和选区引用。
           </p>
         </div>
       </div>
@@ -276,34 +241,7 @@ export function PDFViewer({
           </div>
         </div>
       )}
-
-      {selection && toolbarPosition && (
-        <div
-          className="fixed z-50 flex -translate-x-1/2 items-center gap-1 rounded-md border border-line bg-white p-1 shadow-soft"
-          style={{ left: toolbarPosition.x, top: toolbarPosition.y }}
-        >
-          <SelectionButton label="解释" onClick={() => runAction("explain")} />
-          <SelectionButton label="翻译" onClick={() => runAction("translate")} />
-          <SelectionButton label="总结" onClick={() => runAction("summarize")} />
-          <SelectionButton label="笔记" onClick={() => runAction("note")} />
-        </div>
-      )}
     </div>
-  );
-}
-
-/**
- * 选区工具条按钮。
- * 使用文字按钮是因为四个动作都需要用户明确理解，后续可替换为图标加 tooltip。
- */
-function SelectionButton({ label, onClick }: { label: string; onClick: () => void }) {
-  return (
-    <button
-      className="rounded px-3 py-1.5 text-xs font-medium text-[#303747] hover:bg-[#ecebff] hover:text-brand"
-      onClick={onClick}
-    >
-      {label}
-    </button>
   );
 }
 
@@ -322,40 +260,26 @@ function findPageElement(node: Node): HTMLElement | null {
  */
 function syncBrowserSelection(
   container: HTMLDivElement | null,
-  activePage: number,
-  setSelection: (selection: SelectionContext | null) => void,
-  setToolbarPosition: (position: { x: number; y: number } | null) => void
+  activePage: number
 ): SelectionContext | null {
   const browserSelection = window.getSelection();
   const text = browserSelection?.toString().trim();
 
   if (!container || !browserSelection || !text || browserSelection.rangeCount === 0) {
-    setSelection(null);
-    setToolbarPosition(null);
     return null;
   }
 
   const range = browserSelection.getRangeAt(0);
   const pageElement = findPageElement(range.commonAncestorContainer);
   if (!pageElement || !container.contains(pageElement)) {
-    setSelection(null);
-    setToolbarPosition(null);
     return null;
   }
 
   const rect = range.getBoundingClientRect();
   if (rect.width === 0 && rect.height === 0) {
-    setSelection(null);
-    setToolbarPosition(null);
     return null;
   }
 
   const page = Number(pageElement.getAttribute("data-page-number") ?? activePage);
-  const nextSelection = { page, text };
-  setSelection(nextSelection);
-  setToolbarPosition({
-    x: rect.left + rect.width / 2,
-    y: Math.max(80, rect.top - 52)
-  });
-  return nextSelection;
+  return { page, text };
 }

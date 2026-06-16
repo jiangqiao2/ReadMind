@@ -12,8 +12,10 @@ export interface AnswerQuestionInput {
   sessionId: string;
   /** 用户原始问题。 */
   message: string;
-  /** 可选 PDF 选区，用于“解释这段话”这类局部任务。 */
+  /** 可选 PDF 选区，用于兼容旧的单选区客户端。 */
   selection?: SelectionContext;
+  /** 可选 PDF 多选区，用于带多个原文引用追问。 */
+  selections?: SelectionContext[];
 }
 
 /**
@@ -44,16 +46,17 @@ export type ReaderAgentToolName = (typeof readerAgentTools)[number];
  * 当前实现是可编译的 mock 编排：有选区时直接解释选区；无选区时走 search_chunks 占位检索并返回引用。
  */
 export async function answerQuestion(input: AnswerQuestionInput): Promise<AgentAnswer> {
-  if (input.selection) {
+  const selections = normalizeSelections(input);
+  if (selections.length > 0) {
     return {
-      answer: `这段内容主要是在说明：${input.selection.text}`,
-      citations: [
-        {
-          documentId: input.documentId,
-          page: input.selection.page,
-          quote: input.selection.text
-        }
-      ]
+      answer: `这些引用内容主要是在说明：${selections
+        .map((selection, index) => `引用 ${index + 1}：${selection.text}`)
+        .join("\n")}`,
+      citations: selections.map((selection) => ({
+        documentId: input.documentId,
+        page: selection.page,
+        quote: selection.text
+      }))
     };
   }
 
@@ -68,4 +71,11 @@ export async function answerQuestion(input: AnswerQuestionInput): Promise<AgentA
       "这是 ReaderAgent 的占位回答。当前已通过 search_chunks 工具拿到论文相关片段，后续会替换为真实 OpenAI Agents SDK 工具调用和流式输出。",
     citations: buildCitationContext(chunks)
   };
+}
+
+function normalizeSelections(input: AnswerQuestionInput): SelectionContext[] {
+  if (input.selections && input.selections.length > 0) {
+    return input.selections;
+  }
+  return input.selection ? [input.selection] : [];
 }
