@@ -43,6 +43,28 @@ export class LlmProviderService {
   }
 
   /**
+   * 基于 PDF 选区回答用户的自由追问。
+   * 与快捷“解释”不同，这里优先满足用户在输入框中补充的具体问题。
+   */
+  async generateSelectionQuestionAnswer(
+    question: string,
+    selection: SelectionContext
+  ): Promise<string> {
+    return this.generateAnswer({
+      instruction:
+        "你是 ReadMind 的论文阅读助手。请只基于用户选中的论文文本，用中文回答用户问题；如果选中文本不足以回答，请明确说明缺少依据。",
+      userMessage: `问题：${question}\n\n页码：${selection.page}\n选中文本：\n${selection.text}`,
+      citations: [
+        {
+          documentId: "",
+          page: selection.page,
+          quote: selection.text
+        }
+      ]
+    });
+  }
+
+  /**
    * 根据检索上下文生成文档级问题回答。
    * citations 对应 RAG 检索结果，提示模型只基于这些原文回答。
    */

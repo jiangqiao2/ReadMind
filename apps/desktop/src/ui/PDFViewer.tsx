@@ -1,7 +1,7 @@
-import { useEffect, useMemo, useRef, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import type { SelectionContext } from "@readmind/shared";
 import * as pdfjsLib from "pdfjs-dist";
-import type { PDFDocumentProxy, PDFPageProxy } from "pdfjs-dist";
+import type { PDFDocumentProxy } from "pdfjs-dist";
 import "pdfjs-dist/web/pdf_viewer.css";
 
 pdfjsLib.GlobalWorkerOptions.workerSrc = new URL(
@@ -9,13 +9,13 @@ pdfjsLib.GlobalWorkerOptions.workerSrc = new URL(
   import.meta.url
 ).toString();
 
-/**
- * PDF.js 渲染任务的最小契约。
- * pdfjs-dist 的公开类型在版本间有差异，这里只依赖稳定的 promise/cancel 能力。
- */
-interface CancellablePdfTask {
-  promise?: Promise<unknown>;
-  cancel: () => void;
+type PdfViewerModule = typeof import("pdfjs-dist/web/pdf_viewer.mjs");
+type OfficialPdfViewer = InstanceType<PdfViewerModule["PDFViewer"]>;
+type OfficialPdfLinkService = InstanceType<PdfViewerModule["PDFLinkService"]>;
+type NullableDocumentConsumer = { setDocument: (document: PDFDocumentProxy | null) => void };
+
+declare global {
+  var pdfjsLib: typeof import("pdfjs-dist") | undefined;
 }
 
 /**
@@ -33,6 +33,7 @@ export interface PDFViewerProps {
   scale: number;
   targetPage: number | null;
   onPageChange: (page: number, pageCount: number) => void;
+  onSelectionChange: (selection: SelectionContext) => void;
   onSelectionAction: (action: PDFSelectionAction, selection: SelectionContext) => void;
 }
 
@@ -45,6 +46,7 @@ export function PDFViewer({
   scale,
   targetPage,
   onPageChange,
+  onSelectionChange,
   onSelectionAction
 }: PDFViewerProps) {
   const [documentProxy, setDocumentProxy] = useState<PDFDocumentProxy | null>(null);
@@ -53,31 +55,56 @@ export function PDFViewer({
   const [selection, setSelection] = useState<SelectionContext | null>(null);
   const [toolbarPosition, setToolbarPosition] = useState<{ x: number; y: number } | null>(null);
   const containerRef = useRef<HTMLDivElement | null>(null);
+  const viewerRef = useRef<HTMLDivElement | null>(null);
+  const pdfViewerRef = useRef<OfficialPdfViewer | null>(null);
+  const linkServiceRef = useRef<OfficialPdfLinkService | null>(null);
   const onPageChangeRef = useRef(onPageChange);
+  const onSelectionChangeRef = useRef(onSelectionChange);
+  const lastNotifiedSelectionRef = useRef<string | null>(null);
 
   /** 保存最新页码回调，避免文档加载 effect 依赖父组件回调身份。 */
   useEffect(() => {
     onPageChangeRef.current = onPageChange;
   }, [onPageChange]);
 
+  /** 保存最新选区回调，避免 document 级监听器因为父组件重渲染反复注册。 */
+  useEffect(() => {
+    onSelectionChangeRef.current = onSelectionChange;
+  }, [onSelectionChange]);
+
   /**
-   * 当用户选择新的 PDF 文件时加载文档。
-   * arrayBuffer 只保存在浏览器内存中，后端上传由 App 单独处理。
+   * 当用户选择新的 PDF 文件时，初始化官方 PDF.js viewer 并把文档交给它渲染。
+   * 官方 viewer 负责页面、文本层、annotation layer 和 selection rendering。
    */
   useEffect(() => {
     if (!file) {
       setDocumentProxy(null);
       setPageCount(0);
       setSelection(null);
+      lastNotifiedSelectionRef.current = null;
+      (pdfViewerRef.current as NullableDocumentConsumer | null)?.setDocument(null);
+      (linkServiceRef.current as NullableDocumentConsumer | null)?.setDocument(null);
       return;
     }
 
     let cancelled = false;
+    let loadedDocument: PDFDocumentProxy | null = null;
 
     void file.arrayBuffer().then(async (data) => {
+      const container = containerRef.current;
+      const viewer = viewerRef.current;
+      if (!container || !viewer) return;
+
       const task = pdfjsLib.getDocument({ data });
       const loaded = await task.promise;
       if (cancelled) return;
+      loadedDocument = loaded;
+
+      const { pdfViewer, linkService } = await ensureOfficialViewer(container, viewer);
+      if (cancelled) return;
+
+      linkService.setDocument(loaded);
+      pdfViewer.setDocument(loaded);
       setDocumentProxy(loaded);
       setPageCount(loaded.numPages);
       setActivePage(1);
@@ -86,26 +113,66 @@ export function PDFViewer({
 
     return () => {
       cancelled = true;
+      void loadedDocument?.cleanup();
     };
   }, [file]);
 
-  const pages = useMemo(
-    () => Array.from({ length: pageCount }, (_, index) => index + 1),
-    [pageCount]
-  );
+  async function ensureOfficialViewer(container: HTMLDivElement, viewer: HTMLDivElement) {
+    if (pdfViewerRef.current && linkServiceRef.current) {
+      return {
+        pdfViewer: pdfViewerRef.current,
+        linkService: linkServiceRef.current
+      };
+    }
+
+    globalThis.pdfjsLib = pdfjsLib;
+    const viewerModule = await import("pdfjs-dist/web/pdf_viewer.mjs");
+    const eventBus = new viewerModule.EventBus();
+    const linkService = new viewerModule.PDFLinkService({ eventBus });
+    const pdfViewer = new viewerModule.PDFViewer({
+      container,
+      viewer,
+      eventBus,
+      linkService,
+      textLayerMode: 1,
+      enableSelectionRendering: true,
+      removePageBorders: true
+    });
+
+    linkService.setViewer(pdfViewer);
+    eventBus.on("pagesinit", () => {
+      pdfViewer.currentScale = scale;
+      const totalPages = pdfViewer.pagesCount || pageCount;
+      setPageCount(totalPages);
+      onPageChangeRef.current(pdfViewer.currentPageNumber || 1, totalPages);
+    });
+    eventBus.on("pagechanging", (event: { pageNumber: number }) => {
+      const nextPage = event.pageNumber;
+      setActivePage(nextPage);
+      onPageChangeRef.current(nextPage, pdfViewer.pagesCount || pageCount);
+    });
+
+    pdfViewerRef.current = pdfViewer;
+    linkServiceRef.current = linkService;
+
+    return { pdfViewer, linkService };
+  }
 
   /**
    * 外部点击 citation 时滚动到对应页。
    * targetPage 由右侧 AI 面板传入，PDFViewer 只负责定位页面，不理解 citation 业务结构。
    */
   useEffect(() => {
-    if (!targetPage || !containerRef.current) return;
+    if (!targetPage || !pdfViewerRef.current) return;
 
-    const pageElement = containerRef.current.querySelector<HTMLElement>(
-      `[data-page-number="${targetPage}"]`
-    );
-    pageElement?.scrollIntoView({ behavior: "smooth", block: "start" });
+    pdfViewerRef.current.currentPageNumber = targetPage;
   }, [targetPage]);
+
+  /** 外部缩放按钮更新时，把 scale 同步给官方 viewer。 */
+  useEffect(() => {
+    if (!pdfViewerRef.current) return;
+    pdfViewerRef.current.currentScale = scale;
+  }, [scale]);
 
   /**
    * 监听浏览器原生选区变化。
@@ -113,15 +180,33 @@ export function PDFViewer({
    */
   useEffect(() => {
     function updateSelectionFromDocument() {
-      syncBrowserSelection(containerRef.current, activePage, setSelection, setToolbarPosition);
+      const nextSelection = syncBrowserSelection(
+        containerRef.current,
+        activePage,
+        setSelection,
+        setToolbarPosition
+      );
+      if (!nextSelection) {
+        lastNotifiedSelectionRef.current = null;
+      }
+    }
+
+    function notifySelectionFromDocument() {
+      const nextSelection = syncBrowserSelection(
+        containerRef.current,
+        activePage,
+        setSelection,
+        setToolbarPosition
+      );
+      notifySelection(nextSelection);
     }
 
     document.addEventListener("selectionchange", updateSelectionFromDocument);
-    document.addEventListener("pointerup", updateSelectionFromDocument);
+    document.addEventListener("pointerup", notifySelectionFromDocument);
 
     return () => {
       document.removeEventListener("selectionchange", updateSelectionFromDocument);
-      document.removeEventListener("pointerup", updateSelectionFromDocument);
+      document.removeEventListener("pointerup", notifySelectionFromDocument);
     };
   }, [activePage]);
 
@@ -130,7 +215,25 @@ export function PDFViewer({
    * 页码通过最近的 data-page-number 容器获得，先满足选区解释的产品闭环。
    */
   function handleMouseUp() {
-    syncBrowserSelection(containerRef.current, activePage, setSelection, setToolbarPosition);
+    const nextSelection = syncBrowserSelection(
+      containerRef.current,
+      activePage,
+      setSelection,
+      setToolbarPosition
+    );
+    notifySelection(nextSelection);
+  }
+
+  /** 只在一次有效 PDF 选区完成后通知上层，避免拖拽过程持续覆盖输入框。 */
+  function notifySelection(nextSelection: SelectionContext | null) {
+    if (!nextSelection) {
+      lastNotifiedSelectionRef.current = null;
+      return;
+    }
+    const key = `${nextSelection.page}:${nextSelection.text}`;
+    if (lastNotifiedSelectionRef.current === key) return;
+    lastNotifiedSelectionRef.current = key;
+    onSelectionChangeRef.current(nextSelection);
   }
 
   /**
@@ -142,7 +245,7 @@ export function PDFViewer({
     onSelectionAction(action, selection);
   }
 
-  if (!file || !documentProxy) {
+  if (!file) {
     return (
       <div className="flex h-full items-center justify-center bg-[#fbfbfd] px-8 text-center">
         <div className="max-w-sm">
@@ -158,26 +261,21 @@ export function PDFViewer({
   return (
     <div
       ref={containerRef}
-      className="relative h-full overflow-auto bg-[#fbfbfd] px-10 py-8"
+      className="absolute inset-0 overflow-auto bg-[#fbfbfd]"
       onMouseUp={handleMouseUp}
-      onScroll={() => {
-        const page = detectActivePage(containerRef.current);
-        if (page && page !== activePage) {
-          setActivePage(page);
-          onPageChange(page, pageCount);
-        }
-      }}
     >
-      <div className="mx-auto flex w-fit flex-col gap-6">
-        {pages.map((pageNumber) => (
-          <PDFPage
-            key={`${file.name}-${pageNumber}-${scale}`}
-            documentProxy={documentProxy}
-            pageNumber={pageNumber}
-            scale={scale}
-          />
-        ))}
-      </div>
+      <div ref={viewerRef} className="pdfViewer" />
+
+      {!documentProxy && (
+        <div className="pointer-events-none absolute inset-0 flex items-center justify-center bg-[#fbfbfd] px-8 text-center">
+          <div className="max-w-sm">
+            <div className="text-lg font-semibold">正在渲染 PDF</div>
+            <p className="mt-3 text-sm leading-6 text-muted">
+              正在加载页面和可选中文本层。
+            </p>
+          </div>
+        </div>
+      )}
 
       {selection && toolbarPosition && (
         <div
@@ -191,154 +289,6 @@ export function PDFViewer({
         </div>
       )}
     </div>
-  );
-}
-
-/**
- * 单页 PDF 渲染组件。
- * 每页包含 canvas 层和 textLayer 层，保证视觉渲染和文本选择同时可用。
- */
-function PDFPage({
-  documentProxy,
-  pageNumber,
-  scale
-}: {
-  documentProxy: PDFDocumentProxy;
-  pageNumber: number;
-  scale: number;
-}) {
-  const canvasRef = useRef<HTMLCanvasElement | null>(null);
-  const textLayerRef = useRef<HTMLDivElement | null>(null);
-  const canvasRenderTaskRef = useRef<CancellablePdfTask | null>(null);
-  const textLayerTaskRef = useRef<CancellablePdfTask | null>(null);
-  const [viewportSize, setViewportSize] = useState<{ width: number; height: number } | null>(null);
-
-  /**
-   * 渲染 PDF 页面的 canvas 和文本层。
-   * PDF.js 的 renderTextLayer API 在 v6 中仍可用，能满足 MVP 的文本选择需求。
-   */
-  useEffect(() => {
-    let cancelled = false;
-    let pageRef: PDFPageProxy | null = null;
-
-    cancelPdfTask(canvasRenderTaskRef.current);
-    cancelPdfTask(textLayerTaskRef.current);
-    canvasRenderTaskRef.current = null;
-    textLayerTaskRef.current = null;
-
-    async function renderPage() {
-      const page = await documentProxy.getPage(pageNumber);
-      pageRef = page;
-      if (cancelled) return;
-
-      const viewport = page.getViewport({ scale });
-      setViewportSize({ width: viewport.width, height: viewport.height });
-
-      const canvas = canvasRef.current;
-      const textLayer = textLayerRef.current;
-      if (!canvas || !textLayer) return;
-
-      const context = canvas.getContext("2d");
-      if (!context) return;
-
-      const outputScale = window.devicePixelRatio || 1;
-      canvas.width = Math.floor(viewport.width * outputScale);
-      canvas.height = Math.floor(viewport.height * outputScale);
-      canvas.style.width = `${viewport.width}px`;
-      canvas.style.height = `${viewport.height}px`;
-      context.setTransform(outputScale, 0, 0, outputScale, 0, 0);
-
-      const canvasTask = page.render({ canvas, canvasContext: context, viewport });
-      canvasRenderTaskRef.current = canvasTask;
-      await ignorePdfCancel(canvasTask.promise);
-      if (cancelled || canvasRenderTaskRef.current !== canvasTask) return;
-      canvasRenderTaskRef.current = null;
-
-      textLayer.innerHTML = "";
-      const textContent = await page.getTextContent();
-      if (cancelled) return;
-
-      const textLayerTask = new pdfjsLib.TextLayer({
-        textContentSource: textContent,
-        container: textLayer,
-        viewport
-      });
-      textLayerTaskRef.current = textLayerTask;
-      await ignorePdfCancel(textLayerTask.render());
-      if (textLayerTaskRef.current === textLayerTask) {
-        textLayerTaskRef.current = null;
-      }
-    }
-
-    void renderPage();
-
-    return () => {
-      cancelled = true;
-      cancelPdfTask(canvasRenderTaskRef.current);
-      cancelPdfTask(textLayerTaskRef.current);
-      canvasRenderTaskRef.current = null;
-      textLayerTaskRef.current = null;
-      pageRef?.cleanup();
-    };
-  }, [documentProxy, pageNumber, scale]);
-
-  return (
-    <div
-      className="relative bg-white shadow-[0_0_0_1px_rgba(18,25,38,0.08),0_18px_45px_rgba(18,25,38,0.08)]"
-      data-page-number={pageNumber}
-      style={{
-        width: viewportSize?.width,
-        height: viewportSize?.height
-      }}
-    >
-      <canvas ref={canvasRef} className="absolute inset-0 z-0 select-none" />
-      <div
-        ref={textLayerRef}
-        className="textLayer absolute inset-0 z-10"
-        style={{
-          width: viewportSize?.width,
-          height: viewportSize?.height
-        }}
-      />
-    </div>
-  );
-}
-
-/**
- * 取消 PDF.js 异步渲染任务。
- * 缩放、切换文件和 React StrictMode 重挂载都会触发清理，必须先取消旧任务再复用 canvas。
- */
-function cancelPdfTask(task: CancellablePdfTask | null) {
-  try {
-    task?.cancel();
-  } catch {
-    // PDF.js 任务可能已经完成或取消；这里吞掉异常，避免清理阶段打断 React 生命周期。
-  }
-}
-
-/**
- * 忽略 PDF.js 取消渲染时抛出的异常。
- * 真正的渲染错误仍然抛出，便于开发时发现损坏 PDF 或 worker 问题。
- */
-async function ignorePdfCancel(promise: Promise<unknown>) {
-  try {
-    await promise;
-  } catch (error) {
-    if (isPdfCancelError(error)) return;
-    throw error;
-  }
-}
-
-/**
- * 判断 PDF.js 取消任务异常。
- * 不同版本可能使用 RenderingCancelledException 或 AbortException，所以同时检查 name/message。
- */
-function isPdfCancelError(error: unknown) {
-  if (!(error instanceof Error)) return false;
-  return (
-    error.name === "RenderingCancelledException" ||
-    error.name === "AbortException" ||
-    error.message.toLowerCase().includes("cancel")
   );
 }
 
@@ -375,14 +325,14 @@ function syncBrowserSelection(
   activePage: number,
   setSelection: (selection: SelectionContext | null) => void,
   setToolbarPosition: (position: { x: number; y: number } | null) => void
-) {
+): SelectionContext | null {
   const browserSelection = window.getSelection();
   const text = browserSelection?.toString().trim();
 
   if (!container || !browserSelection || !text || browserSelection.rangeCount === 0) {
     setSelection(null);
     setToolbarPosition(null);
-    return;
+    return null;
   }
 
   const range = browserSelection.getRangeAt(0);
@@ -390,43 +340,22 @@ function syncBrowserSelection(
   if (!pageElement || !container.contains(pageElement)) {
     setSelection(null);
     setToolbarPosition(null);
-    return;
+    return null;
   }
 
   const rect = range.getBoundingClientRect();
   if (rect.width === 0 && rect.height === 0) {
     setSelection(null);
     setToolbarPosition(null);
-    return;
+    return null;
   }
 
   const page = Number(pageElement.getAttribute("data-page-number") ?? activePage);
-  setSelection({ page, text });
+  const nextSelection = { page, text };
+  setSelection(nextSelection);
   setToolbarPosition({
     x: rect.left + rect.width / 2,
     y: Math.max(80, rect.top - 52)
   });
-}
-
-/**
- * 根据滚动容器顶部位置估算当前阅读页。
- * 这是轻量实现，后续可用 IntersectionObserver 提升稳定性。
- */
-function detectActivePage(container: HTMLDivElement | null): number | null {
-  if (!container) return null;
-
-  const containerTop = container.getBoundingClientRect().top;
-  const pages = Array.from(container.querySelectorAll<HTMLElement>("[data-page-number]"));
-  let bestPage: number | null = null;
-  let bestDistance = Number.POSITIVE_INFINITY;
-
-  for (const page of pages) {
-    const distance = Math.abs(page.getBoundingClientRect().top - containerTop - 24);
-    if (distance < bestDistance) {
-      bestDistance = distance;
-      bestPage = Number(page.dataset.pageNumber);
-    }
-  }
-
-  return bestPage;
+  return nextSelection;
 }

@@ -18,11 +18,14 @@ export class AgentsService {
 
   /**
    * 调用 ReaderAgent 回答论文问题。
-   * 选区问题走 provider 生成中文解释；文档问题先用数据库 chunk 做轻量检索，再调用 provider。
+   * 选区问题走 provider 结合用户问题和选中文本回答；文档问题先用数据库 chunk 做轻量检索。
    */
   async answerQuestion(input: AnswerQuestionInput): Promise<AgentAnswer> {
     if (input.selection) {
-      const answer = await this.llmProvider.generateSelectionAnswer("explain", input.selection);
+      const answer = await this.llmProvider.generateSelectionQuestionAnswer(
+        input.message,
+        input.selection
+      );
       return {
         answer,
         citations: [

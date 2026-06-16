@@ -43,6 +43,22 @@ const sampleOutline = [
   { level: 1, label: "5 Conclusion" }
 ];
 
+function formatSelectionDraft(selection: SelectionContext): string {
+  return `引用第 ${selection.page} 页选中文本：\n${selection.text}\n\n我的问题：`;
+}
+
+function createLocalDocument(file: File): Document {
+  const now = new Date().toISOString();
+  return {
+    id: `local-${crypto.randomUUID()}`,
+    title: file.name.replace(/\.pdf$/i, ""),
+    fileName: file.name,
+    status: "uploaded",
+    createdAt: now,
+    updatedAt: now
+  };
+}
+
 /**
  * 桌面端主界面。
  * 负责组织 PDF 文件打开、上传索引、选区 AI 动作和右侧聊天面板状态。
@@ -55,6 +71,7 @@ export function App() {
   const [messages, setMessages] = useState<ChatMessage[]>([]);
   const [paperCard, setPaperCard] = useState<PaperCard | null>(null);
   const [draft, setDraft] = useState("这篇论文的核心贡献是什么？");
+  const [activeSelection, setActiveSelection] = useState<SelectionContext | null>(null);
   const [isSending, setIsSending] = useState(false);
   const [isUploading, setIsUploading] = useState(false);
   const [pdfFile, setPdfFile] = useState<File | null>(null);
@@ -117,6 +134,15 @@ export function App() {
    */
   const handlePdfPageChange = useCallback((page: number, pageCount: number) => {
     setPageState({ page, pageCount });
+  }, []);
+
+  /**
+   * 用户在 PDF 中完成选区后，把原文自动放入右侧输入区。
+   * 新选区覆盖旧草稿，表示用户切换了提问上下文。
+   */
+  const handlePdfSelectionChange = useCallback((selection: SelectionContext) => {
+    setActiveSelection(selection);
+    setDraft(formatSelectionDraft(selection));
   }, []);
 
   /**
@@ -204,6 +230,7 @@ export function App() {
     setPaperCard(null);
     setSession(null);
     setDocument(null);
+    setActiveSelection(null);
     setIsUploading(true);
 
     try {
@@ -215,6 +242,14 @@ export function App() {
 
       setDocument(uploaded.document);
       setSession(createdSession);
+    } catch (error: unknown) {
+      console.warn(
+        error instanceof Error
+          ? `PDF upload failed, falling back to local-only reading: ${error.message}`
+          : "PDF upload failed, falling back to local-only reading"
+      );
+      setDocument(createLocalDocument(file));
+      setSession(null);
     } finally {
       setIsUploading(false);
       event.target.value = "";
@@ -267,7 +302,8 @@ export function App() {
       const response = await apiClient.sendChatMessage(activeSession.id, {
         documentId: document.id,
         message: draft.trim(),
-        mode: "document"
+        mode: activeSelection ? "selection" : "document",
+        ...(activeSelection ? { selection: activeSelection } : {})
       });
       setMessages((current) => [
         ...current,
@@ -275,6 +311,7 @@ export function App() {
         response.assistantMessage
       ]);
       setDraft("");
+      setActiveSelection(null);
     } finally {
       setIsSending(false);
     }
@@ -320,6 +357,7 @@ export function App() {
           pageState={pageState}
           onScaleChange={setScale}
           onPageChange={handlePdfPageChange}
+          onSelectionChange={handlePdfSelectionChange}
           onSelectionAction={handleSelectionAction}
         />
         <AIAssistantPanel
@@ -464,6 +502,7 @@ function PDFWorkspace({
   pageState,
   onScaleChange,
   onPageChange,
+  onSelectionChange,
   onSelectionAction
 }: {
   document: Document | null;
@@ -473,6 +512,7 @@ function PDFWorkspace({
   pageState: { page: number; pageCount: number };
   onScaleChange: (scale: number) => void;
   onPageChange: (page: number, pageCount: number) => void;
+  onSelectionChange: (selection: SelectionContext) => void;
   onSelectionAction: (action: PDFSelectionAction, selection: SelectionContext) => void;
 }) {
   return (
@@ -515,12 +555,13 @@ function PDFWorkspace({
         </div>
       </header>
 
-      <div className="min-h-0 flex-1">
+      <div className="relative min-h-0 flex-1">
         <PDFViewer
           file={file}
           scale={scale}
           targetPage={targetPage}
           onPageChange={onPageChange}
+          onSelectionChange={onSelectionChange}
           onSelectionAction={onSelectionAction}
         />
       </div>
@@ -633,14 +674,17 @@ function AIAssistantPanel({
       </div>
 
       <div className="border-t border-line p-5">
-        <div className="flex items-center gap-3 rounded-lg border border-line bg-white p-2">
-          <input
-            className="min-w-0 flex-1 px-2 text-sm outline-none"
+        <div className="flex items-end gap-3 rounded-lg border border-line bg-white p-2">
+          <textarea
+            className="max-h-40 min-h-[96px] min-w-0 flex-1 resize-none px-2 py-2 text-sm leading-6 outline-none"
             value={draft}
             placeholder="有什么问题尽管问我..."
             onChange={(event) => onDraftChange(event.target.value)}
             onKeyDown={(event) => {
-              if (event.key === "Enter") void onSend();
+              if (event.key === "Enter" && !event.shiftKey) {
+                event.preventDefault();
+                void onSend();
+              }
             }}
           />
           <button

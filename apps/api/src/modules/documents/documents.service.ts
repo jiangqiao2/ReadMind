@@ -17,6 +17,15 @@ import { PrismaService } from "../database/prisma.service.js";
 
 const storageRoot = join(process.cwd(), "storage", "documents");
 
+function normalizeUploadFileName(fileName: string): string {
+  if (!/[\u0080-\u00ff]/.test(fileName)) {
+    return fileName;
+  }
+
+  const decoded = Buffer.from(fileName, "latin1").toString("utf8");
+  return decoded.includes("\uFFFD") ? fileName : decoded;
+}
+
 /**
  * 文档业务服务。
  * 当前实现已经从内存 mock 升级为 Prisma 持久化，并在开发模式把 PDF 保存到本地 storage。
@@ -67,15 +76,16 @@ export class DocumentsService {
     }
 
     await mkdir(storageRoot, { recursive: true });
-    const safeExtension = extname(file.originalname) || ".pdf";
+    const originalName = normalizeUploadFileName(file.originalname);
+    const safeExtension = extname(originalName) || ".pdf";
     const storageKey = `local-${crypto.randomUUID()}${safeExtension}`;
     const storagePath = join(storageRoot, storageKey);
     await writeFile(storagePath, file.buffer);
 
     const created = await this.prisma.document.create({
       data: {
-        title: file.originalname.replace(/\.pdf$/i, ""),
-        fileName: file.originalname,
+        title: originalName.replace(/\.pdf$/i, ""),
+        fileName: originalName,
         storageKey,
         status: "indexing",
         pageCount: 0
