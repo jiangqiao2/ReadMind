@@ -4,8 +4,11 @@ import type {
   CreateChatSessionRequest,
   CreateDocumentRequest,
   CreateDocumentResponse,
+  DeleteDocumentResponse,
   Document,
+  DocumentListResponse,
   DocumentPageText,
+  DocumentSessionResponse,
   DocumentStatusResponse,
   GeneratePaperCardResponse,
   HealthResponse,
@@ -38,7 +41,8 @@ async function request<T>(path: string, init?: RequestInit): Promise<T> {
   });
 
   if (!response.ok) {
-    throw new Error(`API request failed: ${response.status} ${response.statusText}`);
+    const message = await readErrorMessage(response);
+    throw new Error(message ?? `API request failed: ${response.status} ${response.statusText}`);
   }
 
   return response.json() as Promise<T>;
@@ -81,6 +85,24 @@ export const apiClient = {
   },
   /** 读取文档摘要，用于恢复阅读页标题和索引状态。 */
   getDocument: (id: string) => request<Document>(`/documents/${id}`),
+  /** 读取历史文档列表，用于左侧栏文档库。 */
+  listDocuments: () => request<DocumentListResponse>("/documents"),
+  /** 读取历史文档的原始 PDF 文件。 */
+  getDocumentFile: async (id: string) => {
+    const response = await fetch(`${API_BASE_URL}/documents/${id}/file`);
+
+    if (!response.ok) {
+      const message = await readErrorMessage(response);
+      throw new Error(message ?? `PDF download failed: ${response.status} ${response.statusText}`);
+    }
+
+    return response.blob();
+  },
+  /** 删除文档及其对象存储文件。 */
+  deleteDocument: (id: string) =>
+    request<DeleteDocumentResponse>(`/documents/${id}`, {
+      method: "DELETE"
+    }),
   /** 查询文档索引状态，用于打开论文后的后台就绪提示。 */
   getDocumentStatus: (id: string) =>
     request<DocumentStatusResponse>(`/documents/${id}/status`),
@@ -108,6 +130,9 @@ export const apiClient = {
   /** 拉取会话历史消息，后续可用于重新打开文档时恢复右侧 AI 面板。 */
   getChatMessages: (sessionId: string) =>
     request<ChatMessage[]>(`/chat/sessions/${sessionId}/messages`),
+  /** 读取文档最近阅读会话及消息。 */
+  getDocumentSession: (documentId: string) =>
+    request<DocumentSessionResponse>(`/chat/documents/${documentId}/session`),
   /** 获取内置国产模型供应商预设，用于设置页渲染可选模型。 */
   getLlmProviderPresets: () =>
     request<LlmProviderPreset[]>("/settings/llm/providers"),
@@ -126,3 +151,15 @@ export const apiClient = {
       body: JSON.stringify(body ?? {})
     })
 };
+
+async function readErrorMessage(response: Response): Promise<string | null> {
+  try {
+    const body = (await response.json()) as { message?: unknown; error?: unknown };
+    if (typeof body.message === "string") return body.message;
+    if (Array.isArray(body.message)) return body.message.join(", ");
+    if (typeof body.error === "string") return body.error;
+  } catch {
+    return null;
+  }
+  return null;
+}

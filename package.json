@@ -7,6 +7,7 @@
   "scripts": {
     "dev": "corepack pnpm --parallel --stream -r dev",
     "dev:api": "corepack pnpm --filter @readmind/api dev",
+    "dev:worker": "corepack pnpm --filter @readmind/api dev:worker",
     "dev:desktop": "corepack pnpm --filter @readmind/desktop dev",
     "build": "corepack pnpm -r build",
     "typecheck": "corepack pnpm -r typecheck",

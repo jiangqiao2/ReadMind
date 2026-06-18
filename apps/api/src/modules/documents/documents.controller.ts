@@ -1,11 +1,25 @@
-import { Body, Controller, Get, Inject, Param, Post, UploadedFile, UseInterceptors } from "@nestjs/common";
+import {
+  Body,
+  Controller,
+  Delete,
+  Get,
+  Header,
+  Inject,
+  Param,
+  Post,
+  StreamableFile,
+  UploadedFile,
+  UseInterceptors
+} from "@nestjs/common";
 import { FileInterceptor } from "@nestjs/platform-express";
 import {
   CreateDocumentRequestSchema,
   UploadUrlRequestSchema,
   type CreateDocumentRequest,
   type CreateDocumentResponse,
+  type DeleteDocumentResponse,
   type Document,
+  type DocumentListResponse,
   type DocumentPageText,
   type DocumentStatusResponse,
   type UploadDocumentResponse,
@@ -27,7 +41,7 @@ export class DocumentsController {
    * 入参来自请求体，先用 UploadUrlRequestSchema 校验，再返回对象存储上传信息。
    */
   @Post("upload-url")
-  createUploadUrl(@Body() body: UploadUrlRequest): UploadUrlResponse {
+  createUploadUrl(@Body() body: UploadUrlRequest): Promise<UploadUrlResponse> {
     return this.documentsService.createUploadUrl(UploadUrlRequestSchema.parse(body));
   }
 
@@ -38,6 +52,15 @@ export class DocumentsController {
   @Post()
   createDocument(@Body() body: CreateDocumentRequest): Promise<CreateDocumentResponse> {
     return this.documentsService.createDocument(CreateDocumentRequestSchema.parse(body));
+  }
+
+  /**
+   * 读取历史文档列表。
+   * 左侧栏文档库用它恢复已上传论文，而不是只依赖当前本地 File。
+   */
+  @Get()
+  listDocuments(): Promise<DocumentListResponse> {
+    return this.documentsService.listDocuments();
   }
 
   /**
@@ -57,6 +80,28 @@ export class DocumentsController {
   @Get(":id")
   getDocument(@Param("id") id: string): Promise<Document> {
     return this.documentsService.getDocument(id);
+  }
+
+  /**
+   * 代理返回原始 PDF 文件。
+   * 前端重新打开历史文档时用 blob 加载到 PDF.js。
+   */
+  @Get(":id/file")
+  @Header("Content-Type", "application/pdf")
+  async getDocumentFile(@Param("id") id: string): Promise<StreamableFile> {
+    const file = await this.documentsService.getDocumentFile(id);
+    return new StreamableFile(file.buffer, {
+      disposition: `inline; filename="${encodeURIComponent(file.fileName)}"`
+    });
+  }
+
+  /**
+   * 硬删除文档及对象存储文件。
+   * Prisma 级联删除 pages/chunks/sessions/messages/annotations。
+   */
+  @Delete(":id")
+  deleteDocument(@Param("id") id: string): Promise<DeleteDocumentResponse> {
+    return this.documentsService.deleteDocument(id);
   }
 
   /**

@@ -6,6 +6,7 @@ import {
   type ChatMessage,
   type ChatSession,
   type CreateChatSessionRequest,
+  type DocumentSessionResponse,
   type GeneratePaperCardRequest,
   type GeneratePaperCardResponse,
   type SendChatMessageRequest,
@@ -28,6 +29,15 @@ export class ChatController {
   @Post("sessions")
   createSession(@Body() body: CreateChatSessionRequest): Promise<ChatSession> {
     return this.chatService.createSession(CreateChatSessionRequestSchema.parse(body));
+  }
+
+  /**
+   * 读取文档最近阅读会话和消息。
+   * 重新打开历史文档时用于恢复右侧 AI 面板。
+   */
+  @Get("documents/:documentId/session")
+  getDocumentSession(@Param("documentId") documentId: string): Promise<DocumentSessionResponse> {
+    return this.chatService.getDocumentSession(documentId);
   }
 
   /**

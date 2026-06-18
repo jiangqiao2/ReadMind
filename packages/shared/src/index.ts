@@ -82,8 +82,15 @@ export const DocumentSchema = z.object({
   fileName: z.string(),
   status: DocumentStatusSchema,
   pageCount: z.number().int().nonnegative().optional(),
+  indexingError: z.string().optional(),
+  indexedAt: z.string().optional(),
   createdAt: z.string(),
   updatedAt: z.string()
+});
+
+/** 文档列表响应，用于桌面端左侧历史文档库。 */
+export const DocumentListResponseSchema = z.object({
+  documents: z.array(DocumentSchema)
 });
 
 /**
@@ -102,6 +109,8 @@ export const DocumentStatusResponseSchema = z.object({
   id: z.string(),
   status: DocumentStatusSchema,
   pageCount: z.number().int().nonnegative().optional(),
+  indexingError: z.string().optional(),
+  indexedAt: z.string().optional(),
   updatedAt: z.string()
 });
 
@@ -118,6 +127,12 @@ export const DocumentPageTextSchema = z.object({
 /** 创建文档接口响应，保留包裹层便于后续同时返回索引任务信息。 */
 export const CreateDocumentResponseSchema = z.object({
   document: DocumentSchema
+});
+
+/** 删除文档响应。 */
+export const DeleteDocumentResponseSchema = z.object({
+  id: z.string(),
+  deleted: z.literal(true)
 });
 
 /**
@@ -154,6 +169,12 @@ export const ChatMessageSchema = z.object({
   content: z.string(),
   citations: z.array(CitationSchema).default([]),
   createdAt: z.string()
+});
+
+/** 文档最近阅读会话及消息，用于重新打开历史文档时恢复 AI 面板。 */
+export const DocumentSessionResponseSchema = z.object({
+  session: ChatSessionSchema.nullable(),
+  messages: z.array(ChatMessageSchema)
 });
 
 /**
@@ -423,18 +444,24 @@ export type CreateDocumentRequest = z.infer<typeof CreateDocumentRequestSchema>;
 export type UploadDocumentResponse = z.infer<typeof UploadDocumentResponseSchema>;
 /** 文档摘要类型。 */
 export type Document = z.infer<typeof DocumentSchema>;
+/** 文档列表响应类型。 */
+export type DocumentListResponse = z.infer<typeof DocumentListResponseSchema>;
 /** 文档索引状态响应类型。 */
 export type DocumentStatusResponse = z.infer<typeof DocumentStatusResponseSchema>;
 /** PDF 单页文本响应类型。 */
 export type DocumentPageText = z.infer<typeof DocumentPageTextSchema>;
 /** 创建文档响应类型。 */
 export type CreateDocumentResponse = z.infer<typeof CreateDocumentResponseSchema>;
+/** 删除文档响应类型。 */
+export type DeleteDocumentResponse = z.infer<typeof DeleteDocumentResponseSchema>;
 /** 阅读对话会话类型。 */
 export type ChatSession = z.infer<typeof ChatSessionSchema>;
 /** 创建阅读对话会话请求类型。 */
 export type CreateChatSessionRequest = z.infer<typeof CreateChatSessionRequestSchema>;
 /** 聊天消息类型。 */
 export type ChatMessage = z.infer<typeof ChatMessageSchema>;
+/** 文档最近会话响应类型。 */
+export type DocumentSessionResponse = z.infer<typeof DocumentSessionResponseSchema>;
 /** PDF 选区上下文类型。 */
 export type SelectionContext = z.infer<typeof SelectionContextSchema>;
 /** 发送聊天消息请求类型。 */

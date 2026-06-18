@@ -19,5 +19,20 @@ services:
     ports:
       - "6379:6379"
 
+  rustfs:
+    image: rustfs/rustfs:latest
+    container_name: readmind-rustfs
+    restart: unless-stopped
+    environment:
+      RUSTFS_ACCESS_KEY: readmind
+      RUSTFS_SECRET_KEY: readmind-dev-secret
+      RUSTFS_CONSOLE_ENABLE: "true"
+    ports:
+      - "9000:9000"
+      - "9001:9001"
+    volumes:
+      - readmind-rustfs-data:/data
+
 volumes:
   readmind-postgres-data:
+  readmind-rustfs-data:

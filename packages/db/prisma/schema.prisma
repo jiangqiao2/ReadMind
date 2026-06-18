@@ -76,6 +76,10 @@ model Document {
   status      DocumentStatus    @default(uploaded)
   /// PDF 总页数，索引完成后写入。
   pageCount   Int?
+  /// 索引失败时展示给用户的简短原因，不保存内部堆栈。
+  indexingError String?
+  /// 文档最近一次索引成功完成时间。
+  indexedAt   DateTime?
   /// 文档按页抽取出的文本。
   pages       DocumentPage[]
   /// 文档切分出的 RAG 检索块。

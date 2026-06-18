@@ -1,12 +1,15 @@
-import { mkdir, writeFile } from "node:fs/promises";
-import { extname, join } from "node:path";
-import { Inject, Injectable, NotFoundException } from "@nestjs/common";
-import { PDFParse } from "pdf-parse";
-import { chunkDocumentText } from "@readmind/rag-core";
+import {
+  Inject,
+  Injectable,
+  InternalServerErrorException,
+  NotFoundException
+} from "@nestjs/common";
 import type {
   CreateDocumentRequest,
   CreateDocumentResponse,
+  DeleteDocumentResponse,
   Document,
+  DocumentListResponse,
   DocumentPageText,
   DocumentStatusResponse,
   UploadDocumentResponse,
@@ -14,8 +17,12 @@ import type {
   UploadUrlResponse
 } from "@readmind/shared";
 import { PrismaService } from "../database/prisma.service.js";
-
-const storageRoot = join(process.cwd(), "storage", "documents");
+import { StorageService } from "../storage/storage.service.js";
+import {
+  getDocumentIndexingStaleAfterMs,
+  staleIndexingError
+} from "./document-indexing.constants.js";
+import { DocumentIndexingQueue } from "./document-indexing.queue.js";
 
 function normalizeUploadFileName(fileName: string): string {
   if (!/[\u0080-\u00ff]/.test(fileName)) {
@@ -32,70 +39,90 @@ function normalizeUploadFileName(fileName: string): string {
  */
 @Injectable()
 export class DocumentsService {
-  constructor(@Inject(PrismaService) private readonly prisma: PrismaService) {}
+  constructor(
+    @Inject(PrismaService) private readonly prisma: PrismaService,
+    @Inject(StorageService) private readonly storage: StorageService,
+    @Inject(DocumentIndexingQueue) private readonly indexingQueue: DocumentIndexingQueue
+  ) {}
 
   /**
    * 生成上传地址。
    * 当前仍保留 mock URL，方便未来切回对象存储预签名上传；真实可用路径优先走 uploadDocument。
    */
-  createUploadUrl(input: UploadUrlRequest): UploadUrlResponse {
-    const storageKey = `documents/mock-${crypto.randomUUID()}-${input.fileName}`;
+  createUploadUrl(input: UploadUrlRequest): Promise<UploadUrlResponse> {
+    return this.storage.createPresignedUploadUrl(input);
+  }
 
-    return {
-      uploadUrl: `https://storage.readmind.local/${storageKey}`,
-      storageKey,
-      expiresInSeconds: 900
-    };
+  /**
+   * 按创建时间倒序读取历史文档。
+   * 单用户 MVP 暂不按 ownerId 过滤。
+   */
+  async listDocuments(): Promise<DocumentListResponse> {
+    const documents = await this.prisma.document.findMany({
+      orderBy: { createdAt: "desc" }
+    });
+    return { documents: documents.map(toDocumentDto) };
   }
 
   /**
    * 创建云端文档记录。
    * 该接口服务于未来对象存储流程；当前会写入数据库并保持 indexing 状态。
    */
-  createDocument(input: CreateDocumentRequest): Promise<CreateDocumentResponse> {
-    return this.prisma.document
-      .create({
-        data: {
-          title: input.title,
-          fileName: input.fileName,
-          storageKey: input.storageKey,
-          status: "indexing",
-          pageCount: 0
-        }
-      })
-      .then((document) => ({ document: toDocumentDto(document) }));
+  async createDocument(input: CreateDocumentRequest): Promise<CreateDocumentResponse> {
+    const created = await this.prisma.document.create({
+      data: {
+        title: input.title,
+        fileName: input.fileName,
+        storageKey: input.storageKey,
+        status: "indexing",
+        pageCount: 0,
+        indexingError: null,
+        indexedAt: null
+      }
+    });
+
+    await this.enqueueDocumentForIndexing({
+      documentId: created.id,
+      storageKey: created.storageKey
+    });
+
+    return { document: toDocumentDto(created) };
   }
 
   /**
-   * 上传 PDF、保存本地文件并同步建立文本索引。
-   * MVP 先同步完成索引，保证打开论文后可以马上进入选区解释和基础全文问答。
+   * 兼容开发期 multipart 直传。
+   * 文件会先保存进 S3/RustFS，再创建文档记录并进入异步索引队列。
    */
   async uploadDocument(file: Express.Multer.File): Promise<UploadDocumentResponse> {
     if (!file) {
       throw new NotFoundException("PDF file was not provided");
     }
 
-    await mkdir(storageRoot, { recursive: true });
     const originalName = normalizeUploadFileName(file.originalname);
-    const safeExtension = extname(originalName) || ".pdf";
-    const storageKey = `local-${crypto.randomUUID()}${safeExtension}`;
-    const storagePath = join(storageRoot, storageKey);
-    await writeFile(storagePath, file.buffer);
+    const stored = await this.storage.putDocumentObject({
+      fileName: originalName,
+      contentType: file.mimetype || "application/pdf",
+      body: file.buffer
+    });
 
     const created = await this.prisma.document.create({
       data: {
         title: originalName.replace(/\.pdf$/i, ""),
         fileName: originalName,
-        storageKey,
+        storageKey: stored.storageKey,
         status: "indexing",
-        pageCount: 0
+        pageCount: 0,
+        indexingError: null,
+        indexedAt: null
       }
     });
 
-    await this.indexPdf(created.id, file.buffer);
-    const indexed = await this.getDocument(created.id);
+    await this.enqueueDocumentForIndexing({
+      documentId: created.id,
+      storageKey: created.storageKey
+    });
 
-    return { document: indexed };
+    return { document: toDocumentDto(created) };
   }
 
   /**
@@ -103,11 +130,39 @@ export class DocumentsService {
    * 找不到时抛出 NotFoundException，让 Controller 返回标准 404。
    */
   async getDocument(id: string): Promise<Document> {
+    return this.getFreshDocument(id);
+  }
+
+  /**
+   * 从对象存储读取原始 PDF。
+   * 文档不存在时返回 404，存储读取失败交给 Nest 返回标准错误。
+   */
+  async getDocumentFile(id: string): Promise<{ buffer: Buffer; fileName: string }> {
     const document = await this.prisma.document.findUnique({ where: { id } });
     if (!document) {
       throw new NotFoundException(`Document ${id} was not found`);
     }
-    return toDocumentDto(document);
+
+    return {
+      buffer: await this.storage.getObjectBuffer(document.storageKey),
+      fileName: document.fileName
+    };
+  }
+
+  /**
+   * 硬删除文档及 PDF 对象。
+   * 数据库删除依赖 Prisma cascade 清理关联索引、会话、消息和批注。
+   */
+  async deleteDocument(id: string): Promise<DeleteDocumentResponse> {
+    const document = await this.prisma.document.findUnique({ where: { id } });
+    if (!document) {
+      throw new NotFoundException(`Document ${id} was not found`);
+    }
+
+    await this.prisma.document.delete({ where: { id } });
+    await this.storage.deleteObject(document.storageKey);
+
+    return { id, deleted: true };
   }
 
   /**
@@ -115,11 +170,13 @@ export class DocumentsService {
    * 前端可轮询它来判断全文问答是否可用。
    */
   async getDocumentStatus(id: string): Promise<DocumentStatusResponse> {
-    const document = await this.getDocument(id);
+    const document = await this.getFreshDocument(id);
     return {
       id: document.id,
       status: document.status,
       pageCount: document.pageCount,
+      indexingError: document.indexingError,
+      indexedAt: document.indexedAt,
       updatedAt: document.updatedAt
     };
   }
@@ -149,69 +206,49 @@ export class DocumentsService {
     };
   }
 
-  /**
-   * 从 PDF buffer 抽取文本并写入 page/chunk。
-   * 优先使用 pdf-parse 的按页文本结果；如果没有页结果，再退回到平均切分整篇文本。
-   */
-  private async indexPdf(documentId: string, buffer: Buffer): Promise<void> {
-    try {
-      const parser = new PDFParse({ data: buffer });
-      const parsed = await parser.getText().finally(() => parser.destroy());
-      const pageCount = parsed.total || parsed.pages.length || 1;
-      const pages = parsed.pages.length
-        ? parsed.pages.map((page) => ({
-            page: page.num,
-            text: normalizePdfText(page.text) || "No extractable text was found on this page."
-          }))
-        : splitTextIntoPages(parsed.text, pageCount).map((text, index) => ({
-            page: index + 1,
-            text
-          }));
-      const chunks = chunkDocumentText({
-        documentId,
-        pages,
-        maxCharacters: 1600
-      });
+  private async getFreshDocument(id: string): Promise<Document> {
+    const document = await this.prisma.document.findUnique({ where: { id } });
+    if (!document) {
+      throw new NotFoundException(`Document ${id} was not found`);
+    }
 
-      await this.prisma.$transaction([
-        this.prisma.documentPage.deleteMany({ where: { documentId } }),
-        this.prisma.documentChunk.deleteMany({ where: { documentId } }),
-        ...pages.map((page) =>
-          this.prisma.documentPage.create({
-            data: {
-              documentId,
-              pageNumber: page.page,
-              text: page.text
-            }
-          })
-        ),
-        ...chunks.map((chunk) =>
-          this.prisma.documentChunk.create({
-            data: {
-              id: chunk.chunkId,
-              documentId,
-              pageStart: chunk.pageStart,
-              pageEnd: chunk.pageEnd,
-              sectionTitle: chunk.sectionTitle,
-              text: chunk.text,
-              tokenCount: Math.ceil(chunk.text.length / 4)
-            }
-          })
-        ),
-        this.prisma.document.update({
-          where: { id: documentId },
+    if (document.status === "indexing" && isStaleIndexingDocument(document.updatedAt)) {
+      const failed = await this.prisma.$transaction(async (tx) => {
+        await tx.documentPage.deleteMany({ where: { documentId: id } });
+        await tx.documentChunk.deleteMany({ where: { documentId: id } });
+        return tx.document.update({
+          where: { id },
           data: {
-            status: "ready",
-            pageCount
+            status: "failed",
+            indexingError: staleIndexingError,
+            indexedAt: null
           }
-        })
-      ]);
+        });
+      });
+      return toDocumentDto(failed);
+    }
+
+    return toDocumentDto(document);
+  }
+
+  private async enqueueDocumentForIndexing(input: {
+    documentId: string;
+    storageKey: string;
+  }): Promise<void> {
+    try {
+      await this.indexingQueue.enqueue(input);
     } catch (error) {
       await this.prisma.document.update({
-        where: { id: documentId },
-        data: { status: "failed" }
+        where: { id: input.documentId },
+        data: {
+          status: "failed",
+          indexingError: "索引任务入队失败，请确认 Redis 正在运行。",
+          indexedAt: null
+        }
       });
-      throw error;
+      throw new InternalServerErrorException(
+        error instanceof Error ? error.message : "Document indexing queue unavailable"
+      );
     }
   }
 }
@@ -226,6 +263,8 @@ function toDocumentDto(document: {
   fileName: string;
   status: Document["status"];
   pageCount: number | null;
+  indexingError: string | null;
+  indexedAt: Date | null;
   createdAt: Date;
   updatedAt: Date;
 }): Document {
@@ -235,28 +274,13 @@ function toDocumentDto(document: {
     fileName: document.fileName,
     status: document.status,
     pageCount: document.pageCount ?? undefined,
+    indexingError: document.indexingError ?? undefined,
+    indexedAt: document.indexedAt?.toISOString(),
     createdAt: document.createdAt.toISOString(),
     updatedAt: document.updatedAt.toISOString()
   };
 }
 
-/**
- * 将整篇文本按页数粗略拆分。
- * 这是索引 MVP 的折中方案，能保证每页都有文本上下文，后续会替换为精确分页抽取。
- */
-function splitTextIntoPages(text: string, pageCount: number): string[] {
-  const normalized = normalizePdfText(text) || "No extractable text was found in this PDF.";
-  const pageSize = Math.max(1, Math.ceil(normalized.length / pageCount));
-
-  return Array.from({ length: pageCount }, (_, index) =>
-    normalized.slice(index * pageSize, (index + 1) * pageSize).trim()
-  );
-}
-
-/**
- * 清理 PDF 抽取文本中的数据库非法字符。
- * 某些 PDF 字体或编码会产生 NUL 字符，PostgreSQL text 字段不接受 0x00，必须在入库前剔除。
- */
-function normalizePdfText(text: string): string {
-  return text.replace(/\u0000/g, "").trim();
+function isStaleIndexingDocument(updatedAt: Date): boolean {
+  return Date.now() - updatedAt.getTime() > getDocumentIndexingStaleAfterMs();
 }

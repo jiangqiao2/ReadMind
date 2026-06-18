@@ -10,7 +10,7 @@ import {
   Send,
   Settings,
   Star,
-  StickyNote,
+  Trash2,
   X
 } from "lucide-react";
 import { useCallback, useEffect, useMemo, useState } from "react";
@@ -50,9 +50,37 @@ function createLocalDocument(file: File): Document {
     title: file.name.replace(/\.pdf$/i, ""),
     fileName: file.name,
     status: "uploaded",
+    indexingError: "后端或对象存储不可用，仅支持本地 PDF 阅读。",
     createdAt: now,
     updatedAt: now
   };
+}
+
+function getAssistantStatusMessage(document: Document | null): string {
+  if (!document) {
+    return "打开 PDF 后，我会在索引完成后帮你回答论文问题。";
+  }
+
+  if (document.status === "ready") {
+    return "选中 PDF 文本后可以带着引用提问，也可以直接问整篇论文。";
+  }
+
+  if (document.status === "failed") {
+    return document.indexingError ?? "PDF 索引失败，请重新上传后再试。";
+  }
+
+  if (document.status === "indexing") {
+    return "论文正在索引中，完成后会自动启用问答和论文卡片。";
+  }
+
+  return "论文已上传，等待索引任务开始。";
+}
+
+function upsertDocument(documents: Document[], nextDocument: Document): Document[] {
+  return [
+    nextDocument,
+    ...documents.filter((document) => document.id !== nextDocument.id)
+  ].sort((left, right) => Date.parse(right.createdAt) - Date.parse(left.createdAt));
 }
 
 /**
@@ -63,6 +91,8 @@ export function App() {
   const [health, setHealth] = useState<HealthResponse | null>(null);
   const [healthError, setHealthError] = useState<string | null>(null);
   const [document, setDocument] = useState<Document | null>(null);
+  const [documents, setDocuments] = useState<Document[]>([]);
+  const [documentLibraryError, setDocumentLibraryError] = useState<string | null>(null);
   const [session, setSession] = useState<ChatSession | null>(null);
   const [messages, setMessages] = useState<ChatMessage[]>([]);
   const [paperCard, setPaperCard] = useState<PaperCard | null>(null);
@@ -70,6 +100,8 @@ export function App() {
   const [activeSelections, setActiveSelections] = useState<SelectionContext[]>([]);
   const [isSending, setIsSending] = useState(false);
   const [isUploading, setIsUploading] = useState(false);
+  const [openingDocumentId, setOpeningDocumentId] = useState<string | null>(null);
+  const [deletingDocumentId, setDeletingDocumentId] = useState<string | null>(null);
   const [pdfFile, setPdfFile] = useState<File | null>(null);
   const [scale, setScale] = useState(1.15);
   const [pageState, setPageState] = useState({ page: 0, pageCount: 0 });
@@ -93,6 +125,19 @@ export function App() {
       .catch((error: unknown) => {
         setHealth(null);
         setHealthError(error instanceof Error ? error.message : "API unavailable");
+      });
+  }, []);
+
+  /** 启动后加载历史文档列表，恢复左侧栏文档库。 */
+  useEffect(() => {
+    void apiClient
+      .listDocuments()
+      .then((response) => {
+        setDocuments(response.documents);
+        setDocumentLibraryError(null);
+      })
+      .catch((error: unknown) => {
+        setDocumentLibraryError(error instanceof Error ? error.message : "文档列表加载失败");
       });
   }, []);
 
@@ -123,6 +168,54 @@ export function App() {
     if (healthError) return "API offline";
     return "Checking API";
   }, [health, healthError]);
+
+  const isDocumentReady = document?.status === "ready";
+
+  useEffect(() => {
+    if (!document || document.id.startsWith("local-") || document.status !== "indexing") {
+      return;
+    }
+
+    const interval = window.setInterval(() => {
+      void apiClient
+        .getDocumentStatus(document.id)
+        .then((status) => {
+          setDocument((current) =>
+            current?.id === status.id
+              ? {
+                  ...current,
+                  status: status.status,
+                  pageCount: status.pageCount,
+                  indexingError: status.indexingError,
+                  indexedAt: status.indexedAt,
+                  updatedAt: status.updatedAt
+                }
+              : current
+          );
+          setDocuments((current) =>
+            current.map((item) =>
+              item.id === status.id
+                ? {
+                    ...item,
+                    status: status.status,
+                    pageCount: status.pageCount,
+                    indexingError: status.indexingError,
+                    indexedAt: status.indexedAt,
+                    updatedAt: status.updatedAt
+                  }
+                : item
+            )
+          );
+        })
+        .catch((error: unknown) => {
+          console.warn(
+            error instanceof Error ? `Document status polling failed: ${error.message}` : error
+          );
+        });
+    }, 1500);
+
+    return () => window.clearInterval(interval);
+  }, [document?.id, document?.status]);
 
   /**
    * 接收 PDFViewer 识别到的当前页。
@@ -231,13 +324,38 @@ export function App() {
     setIsUploading(true);
 
     try {
-      const uploaded = await apiClient.uploadDocument(file);
+      const uploadTarget = await apiClient.createUploadUrl({
+        fileName: file.name,
+        contentType: file.type || "application/pdf",
+        sizeBytes: file.size
+      });
+      const uploadResponse = await fetch(uploadTarget.uploadUrl, {
+        method: "PUT",
+        headers: {
+          "Content-Type": file.type || "application/pdf"
+        },
+        body: file
+      });
+
+      if (!uploadResponse.ok) {
+        throw new Error(
+          `Object storage upload failed: ${uploadResponse.status} ${uploadResponse.statusText}`
+        );
+      }
+
+      const uploaded = await apiClient.createDocument({
+        title: file.name.replace(/\.pdf$/i, ""),
+        fileName: file.name,
+        storageKey: uploadTarget.storageKey,
+        sizeBytes: file.size
+      });
+      setDocument(uploaded.document);
+      setDocuments((current) => upsertDocument(current, uploaded.document));
       const createdSession = await apiClient.createChatSession({
         documentId: uploaded.document.id,
         title: file.name
       });
 
-      setDocument(uploaded.document);
       setSession(createdSession);
     } catch (error: unknown) {
       console.warn(
@@ -254,11 +372,72 @@ export function App() {
   }
 
   /**
+   * 从历史文档库重新打开 PDF。
+   * API 代理返回 blob，前端临时构造成 File 复用 PDFViewer。
+   */
+  async function handleOpenDocument(documentId: string) {
+    setOpeningDocumentId(documentId);
+    setDocumentLibraryError(null);
+    try {
+      const [nextDocument, fileBlob, sessionResponse] = await Promise.all([
+        apiClient.getDocument(documentId),
+        apiClient.getDocumentFile(documentId),
+        apiClient.getDocumentSession(documentId)
+      ]);
+      const nextFile = new File([fileBlob], nextDocument.fileName, {
+        type: fileBlob.type || "application/pdf"
+      });
+
+      setDocument(nextDocument);
+      setDocuments((current) => upsertDocument(current, nextDocument));
+      setPdfFile(nextFile);
+      setSession(sessionResponse.session);
+      setMessages(sessionResponse.messages);
+      setPaperCard(null);
+      setActiveSelections([]);
+      setTargetPage(null);
+      setPageState({ page: 0, pageCount: nextDocument.pageCount ?? 0 });
+    } catch (error: unknown) {
+      setDocumentLibraryError(error instanceof Error ? error.message : "打开历史文档失败");
+    } finally {
+      setOpeningDocumentId(null);
+    }
+  }
+
+  async function handleDeleteDocument(documentId: string) {
+    const target = documents.find((item) => item.id === documentId);
+    if (!window.confirm(`删除「${target?.title ?? "这篇文档"}」？此操作不可恢复。`)) {
+      return;
+    }
+
+    setDeletingDocumentId(documentId);
+    setDocumentLibraryError(null);
+    try {
+      await apiClient.deleteDocument(documentId);
+      setDocuments((current) => current.filter((item) => item.id !== documentId));
+      if (document?.id === documentId) {
+        setDocument(null);
+        setPdfFile(null);
+        setSession(null);
+        setMessages([]);
+        setPaperCard(null);
+        setActiveSelections([]);
+        setTargetPage(null);
+        setPageState({ page: 0, pageCount: 0 });
+      }
+    } catch (error: unknown) {
+      setDocumentLibraryError(error instanceof Error ? error.message : "删除文档失败");
+    } finally {
+      setDeletingDocumentId(null);
+    }
+  }
+
+  /**
    * 发送右侧 AI 面板中的普通问题。
    * 若用户未选区，则走文档级问答；后端会通过 RAG 检索当前文档 chunk。
    */
   async function handleSend() {
-    if (!document || !draft.trim()) return;
+    if (!document || !isDocumentReady || !draft.trim()) return;
 
     const activeSession =
       session ??
@@ -293,7 +472,7 @@ export function App() {
    * 这是 M4 的产品入口，用于让学生快速看到研究问题、贡献、方法和局限。
    */
   async function handleGeneratePaperCard() {
-    if (!document) return;
+    if (!document || !isDocumentReady) return;
 
     setIsSending(true);
     try {
@@ -317,8 +496,15 @@ export function App() {
       <div className="mx-auto grid h-full max-w-[1680px] grid-cols-[280px_minmax(520px,1fr)_430px] overflow-hidden rounded-lg border border-line bg-white shadow-soft">
         <LeftSidebar
           connectionLabel={connectionLabel}
+          documents={documents}
+          activeDocumentId={document?.id ?? null}
+          documentLibraryError={documentLibraryError}
           isUploading={isUploading}
+          openingDocumentId={openingDocumentId}
+          deletingDocumentId={deletingDocumentId}
           onOpenSettings={openSettingsPanel}
+          onOpenDocument={(documentId) => void handleOpenDocument(documentId)}
+          onDeleteDocument={(documentId) => void handleDeleteDocument(documentId)}
         />
         <PDFWorkspace
           document={document}
@@ -337,6 +523,7 @@ export function App() {
           draft={draft}
           activeSelections={activeSelections}
           isSending={isSending}
+          isDocumentReady={isDocumentReady}
           onDraftChange={setDraft}
           onRemoveSelection={(index) =>
             setActiveSelections((current) => current.filter((_, itemIndex) => itemIndex !== index))
@@ -370,8 +557,15 @@ export function App() {
  */
 interface SidebarProps {
   connectionLabel: string;
+  documents: Document[];
+  activeDocumentId: string | null;
+  documentLibraryError: string | null;
   isUploading: boolean;
+  openingDocumentId: string | null;
+  deletingDocumentId: string | null;
   onOpenSettings: () => void;
+  onOpenDocument: (documentId: string) => void;
+  onDeleteDocument: (documentId: string) => void;
 }
 
 /**
@@ -380,8 +574,15 @@ interface SidebarProps {
  */
 function LeftSidebar({
   connectionLabel,
+  documents,
+  activeDocumentId,
+  documentLibraryError,
   isUploading,
-  onOpenSettings
+  openingDocumentId,
+  deletingDocumentId,
+  onOpenSettings,
+  onOpenDocument,
+  onDeleteDocument
 }: SidebarProps) {
   return (
     <aside className="flex min-w-0 flex-col border-r border-line bg-panel">
@@ -407,15 +608,42 @@ function LeftSidebar({
         </label>
 
         <nav className="space-y-1 text-sm">
-          <SidebarItem icon={<Clock3 size={18} />} label="最近文件" />
           <SidebarItem icon={<Star size={18} />} label="我的收藏" />
-          <SidebarItem icon={<StickyNote size={18} />} label="笔记记录" />
-          <SidebarItem
-            icon={<Settings size={18} />}
-            label="设置"
-            onClick={onOpenSettings}
-          />
+          <SidebarItem icon={<Settings size={18} />} label="设置" onClick={onOpenSettings} />
         </nav>
+
+        <div className="h-px bg-line" />
+
+        <section>
+          <div className="mb-3 flex items-center gap-2 text-sm font-semibold">
+            <Clock3 size={16} />
+            <span>最近文件</span>
+          </div>
+          {documentLibraryError && (
+            <div className="mb-3 rounded-md border border-[#f0c6c6] bg-[#fff5f5] px-3 py-2 text-xs leading-5 text-[#9f3434]">
+              {documentLibraryError}
+            </div>
+          )}
+          <div className="max-h-[260px] space-y-2 overflow-auto pr-1">
+            {documents.length === 0 ? (
+              <div className="rounded-md border border-dashed border-line px-3 py-4 text-xs leading-5 text-muted">
+                还没有历史文档。上传 PDF 后会出现在这里。
+              </div>
+            ) : (
+              documents.map((item) => (
+                <DocumentLibraryItem
+                  key={item.id}
+                  document={item}
+                  isActive={item.id === activeDocumentId}
+                  isOpening={item.id === openingDocumentId}
+                  isDeleting={item.id === deletingDocumentId}
+                  onOpen={onOpenDocument}
+                  onDelete={onDeleteDocument}
+                />
+              ))
+            )}
+          </div>
+        </section>
 
         <div className="h-px bg-line" />
 
@@ -462,6 +690,84 @@ function SidebarItem({
       <span>{label}</span>
     </button>
   );
+}
+
+function DocumentLibraryItem({
+  document,
+  isActive,
+  isOpening,
+  isDeleting,
+  onOpen,
+  onDelete
+}: {
+  document: Document;
+  isActive: boolean;
+  isOpening: boolean;
+  isDeleting: boolean;
+  onOpen: (documentId: string) => void;
+  onDelete: (documentId: string) => void;
+}) {
+  const statusLabel = getDocumentLibraryStatus(document);
+
+  return (
+    <div
+      className={`group rounded-md border px-2.5 py-2 transition ${
+        isActive ? "border-brand bg-white" : "border-line bg-transparent hover:bg-white"
+      }`}
+    >
+      <div className="flex min-w-0 items-start gap-2">
+        <button
+          className="min-w-0 flex-1 text-left"
+          disabled={isOpening || isDeleting}
+          onClick={() => onOpen(document.id)}
+        >
+          <div className="truncate text-sm font-medium text-[#202232]">
+            {document.title}
+          </div>
+          <div className="mt-1 flex min-w-0 items-center gap-2 text-xs text-muted">
+            <span className="shrink-0">{statusLabel}</span>
+            <span className="min-w-0 truncate">{formatDocumentDate(document.createdAt)}</span>
+          </div>
+        </button>
+        <button
+          className="flex size-7 shrink-0 items-center justify-center rounded text-muted opacity-70 hover:bg-panel hover:text-[#9f3434] group-hover:opacity-100 disabled:cursor-not-allowed disabled:opacity-30"
+          disabled={isOpening || isDeleting}
+          onClick={() => onDelete(document.id)}
+          aria-label={`删除 ${document.title}`}
+          title="删除"
+        >
+          <Trash2 size={14} />
+        </button>
+      </div>
+      {(isOpening || isDeleting) && (
+        <div className="mt-1 text-xs text-muted">
+          {isDeleting ? "删除中..." : "打开中..."}
+        </div>
+      )}
+    </div>
+  );
+}
+
+function getDocumentLibraryStatus(document: Document): string {
+  if (document.status === "ready") {
+    return document.pageCount ? `${document.pageCount} 页` : "已就绪";
+  }
+  if (document.status === "failed") {
+    return "索引失败";
+  }
+  if (document.status === "indexing") {
+    return "索引中";
+  }
+  return "已上传";
+}
+
+function formatDocumentDate(value: string): string {
+  return new Intl.DateTimeFormat("zh-CN", {
+    month: "2-digit",
+    day: "2-digit",
+    hour: "2-digit",
+    minute: "2-digit"
+  }).format(new Date(value));
 }
 
 /**
@@ -551,6 +857,7 @@ interface AssistantProps {
   draft: string;
   activeSelections: SelectionContext[];
   isSending: boolean;
+  isDocumentReady: boolean;
   onDraftChange: (value: string) => void;
   onRemoveSelection: (index: number) => void;
   onSend: () => void;
@@ -569,12 +876,15 @@ function AIAssistantPanel({
   draft,
   activeSelections,
   isSending,
+  isDocumentReady,
   onDraftChange,
   onRemoveSelection,
   onSend,
   onGeneratePaperCard,
   onCitationClick
 }: AssistantProps) {
+  const statusMessage = getAssistantStatusMessage(document);
+
   return (
     <aside className="flex min-h-0 min-w-0 flex-col border-l border-line bg-white">
       <header className="flex h-16 items-center justify-between border-b border-line px-6">
@@ -591,7 +901,7 @@ function AIAssistantPanel({
             <div>
               <div className="text-sm font-semibold">你好，我是你的 AI 阅读助手</div>
               <div className="mt-1 text-sm text-muted">
-                选中 PDF 文本后可以带着引用提问，也可以直接问整篇论文。
+                {statusMessage}
               </div>
             </div>
           </div>
@@ -610,7 +920,7 @@ function AIAssistantPanel({
           </div>
           <button
             className="mt-3 flex h-10 w-full items-center justify-center rounded-md bg-[#202232] text-sm font-semibold text-white transition hover:bg-[#2b2e42] disabled:cursor-not-allowed disabled:opacity-60"
-            disabled={!document || isSending}
+            disabled={!isDocumentReady || isSending}
             onClick={() => void onGeneratePaperCard()}
           >
             生成论文卡片
@@ -663,7 +973,7 @@ function AIAssistantPanel({
               placeholder="有什么问题尽管问我..."
               onChange={(event) => onDraftChange(event.target.value)}
               onKeyDown={(event) => {
-                if (event.key === "Enter" && !event.shiftKey) {
+                if (event.key === "Enter" && !event.shiftKey && isDocumentReady) {
                   event.preventDefault();
                   void onSend();
                 }
@@ -671,7 +981,7 @@ function AIAssistantPanel({
             />
             <button
               className="flex size-10 items-center justify-center rounded-md bg-brand text-white disabled:cursor-not-allowed disabled:opacity-50"
-              disabled={!document || !draft.trim() || isSending}
+              disabled={!isDocumentReady || !draft.trim() || isSending}
               onClick={() => void onSend()}
               aria-label="Send"
             >

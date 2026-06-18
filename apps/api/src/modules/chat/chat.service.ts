@@ -1,9 +1,10 @@
-import { Inject, Injectable, NotFoundException } from "@nestjs/common";
+import { ConflictException, Inject, Injectable, NotFoundException } from "@nestjs/common";
 import type {
   ChatMessage,
   ChatSession,
   Citation,
   CreateChatSessionRequest,
+  DocumentSessionResponse,
   GeneratePaperCardRequest,
   GeneratePaperCardResponse,
   SelectionContext,
@@ -40,6 +41,41 @@ export class ChatService {
   }
 
   /**
+   * 读取文档最近会话及消息。
+   * 没有历史会话时返回空状态，让前端在首次提问时再创建 session。
+   */
+  async getDocumentSession(documentId: string): Promise<DocumentSessionResponse> {
+    const document = await this.prisma.document.findUnique({
+      where: { id: documentId },
+      select: { id: true }
+    });
+
+    if (!document) {
+      throw new NotFoundException(`Document ${documentId} was not found`);
+    }
+
+    const session = await this.prisma.chatSession.findFirst({
+      where: { documentId },
+      orderBy: { updatedAt: "desc" }
+    });
+
+    if (!session) {
+      return { session: null, messages: [] };
+    }
+
+    const messages = await this.prisma.chatMessage.findMany({
+      where: { sessionId: session.id },
+      orderBy: { createdAt: "asc" },
+      include: { citations: true }
+    });
+
+    return {
+      session: toSessionDto(session),
+      messages: messages.map(toMessageDto)
+    };
+  }
+
+  /**
    * 写入用户消息并调用 Agent 生成助手回答。
    * 成功后同时持久化 assistant message 和 citations，前端可直接追加返回结果。
    */
@@ -48,6 +84,7 @@ export class ChatService {
     input: SendChatMessageRequest
   ): Promise<SendChatMessageResponse> {
     const session = await this.ensureSession(sessionId);
+    await this.ensureDocumentReady(input.documentId);
 
     const userMessage = await this.prisma.chatMessage.create({
       data: {
@@ -82,6 +119,8 @@ export class ChatService {
    * 该入口服务于“学生快速建立论文认知”的 M4 里程碑。
    */
   async generatePaperCard(input: GeneratePaperCardRequest): Promise<GeneratePaperCardResponse> {
+    await this.ensureDocumentReady(input.documentId);
+
     const session = await this.prisma.chatSession.create({
       data: {
         documentId: input.documentId,
@@ -130,6 +169,25 @@ export class ChatService {
       throw new NotFoundException(`Chat session ${sessionId} was not found`);
     }
     return session;
+  }
+
+  private async ensureDocumentReady(documentId: string): Promise<void> {
+    const document = await this.prisma.document.findUnique({
+      where: { id: documentId },
+      select: { status: true, indexingError: true }
+    });
+
+    if (!document) {
+      throw new NotFoundException(`Document ${documentId} was not found`);
+    }
+
+    if (document.status !== "ready") {
+      throw new ConflictException(
+        document.status === "failed"
+          ? document.indexingError ?? "Document indexing failed"
+          : "Document indexing is still in progress"
+      );
+    }
   }
 
   /**

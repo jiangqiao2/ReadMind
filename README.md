@@ -30,6 +30,7 @@ infra/
 ```bash
 pnpm install
 pnpm dev:api
+pnpm dev:worker
 pnpm dev:desktop
 ```
 
@@ -38,6 +39,7 @@ If `pnpm` is not on your PATH, use Corepack:
 ```bash
 corepack pnpm install
 corepack pnpm dev:api
+corepack pnpm dev:worker
 corepack pnpm dev:desktop
 ```
 
@@ -69,6 +71,7 @@ Run the app in development:
 
 ```bash
 corepack pnpm dev:api
+corepack pnpm dev:worker
 corepack pnpm dev:desktop
 ```
 
@@ -82,4 +85,8 @@ http://localhost:5173
 
 The app now supports opening a real local PDF in the browser development shell, rendering it with PDF.js, selecting text, and sending selection actions to the backend. The backend stores documents, pages, chunks, chat messages, citations, and annotations through Prisma.
 
+PDF uploads return immediately with an `indexing` status. Run the document indexing worker alongside the API so BullMQ can read PDFs from RustFS/S3, extract page text and chunks, and update documents to `ready` or `failed`.
+
 AI model settings are configurable from the desktop left sidebar `设置` entry. The MVP includes presets for DeepSeek, 豆包/火山方舟, 通义千问/百炼, Kimi, 智谱 GLM, MiniMax, 百度千帆, 腾讯混元, 讯飞星火, and a custom OpenAI-compatible endpoint. If no API key is configured, the backend returns a local fallback answer. Saved local settings live under `storage/settings` and are ignored by git because they may contain a model API key.
+
+See [docs/ROADMAP.md](docs/ROADMAP.md) for the staged product and engineering checklist.
